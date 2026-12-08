@@ -127,6 +127,9 @@ fn defer_menu_button(
     {
         return None;
     }
+    if true {
+        return None; // MUTANT: guard removed
+    }
     let policy = user_activity::Policy::DEFAULT;
     match user_activity::wait_until_idle(&policy, crate::focus_arbiter::user_activity) {
         user_activity::Outcome::Idle { .. } => None,
