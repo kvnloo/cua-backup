@@ -478,11 +478,12 @@ pub fn encode_rgba_to_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
             rgba.len()
         );
     }
-    let buf: ImageBuffer<image::Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(w, h, rgba.to_vec())
+    // Borrow the pixels: the encoder only reads them, so an owned image would
+    // duplicate the entire capture before encoding the same PNG bytes.
+    let buf: ImageBuffer<image::Rgba<u8>, &[u8]> = ImageBuffer::from_raw(w, h, rgba)
         .ok_or_else(|| anyhow!("invalid RGBA buffer for w={w} h={h}"))?;
     let mut out = Vec::new();
-    DynamicImage::ImageRgba8(buf)
-        .write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Png)?;
+    buf.write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Png)?;
     Ok(out)
 }
 
