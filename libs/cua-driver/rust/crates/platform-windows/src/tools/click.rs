@@ -1027,12 +1027,16 @@ impl Tool for ClickTool {
                     return r;
                 }
             }
-            // Chromium's UIA Invoke raises a fully occluded renderer, while a
-            // targeted PostMessage left click reaches the renderer without
-            // changing foreground, z-order, or the real cursor. Keep AX for
-            // target resolution and use the posted-message transport only for
-            // the empirically verified single-left-click shape.
-            if delivery.is_background()
+            // Chromium's PostMessage left-click silently drops on Electron/React
+            // buttons while returning ok (`unverifiable`), preventing
+            // `inject_click_screen` (PT_PEN + NoActivateGuard) and structured
+            // occlusion refusals from running. Keep legacy PostMessage opt-in
+            // only via `CUA_DRIVER_CHROMIUM_POST_CLICK=1`.
+            let use_legacy_chromium_post = std::env::var("CUA_DRIVER_CHROMIUM_POST_CLICK")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+            if use_legacy_chromium_post
+                && delivery.is_background()
                 && btn == "left"
                 && count == 1
                 && crate::input::is_chromium_target_window(hwnd)
@@ -1333,10 +1337,14 @@ impl Tool for ClickTool {
                     return r;
                 }
             }
-            // Match the AX-addressed Chromium route above: the point remains
-            // PX-resolved, but transport uses the background-safe posted
-            // message path proven against the fully occluded fixture.
-            if delivery.is_background()
+            // Legacy PostMessage Chromium pixel route is opt-in only via
+            // `CUA_DRIVER_CHROMIUM_POST_CLICK=1`; default falls through to
+            // `inject_click_screen` (PT_PEN + NoActivateGuard + occlusion check).
+            let use_legacy_chromium_post_px = std::env::var("CUA_DRIVER_CHROMIUM_POST_CLICK")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+            if use_legacy_chromium_post_px
+                && delivery.is_background()
                 && btn == "left"
                 && count == 1
                 && crate::input::is_chromium_target_window(hwnd)
