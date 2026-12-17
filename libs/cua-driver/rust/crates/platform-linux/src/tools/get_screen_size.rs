@@ -57,6 +57,10 @@ impl Tool for GetScreenSizeTool {
                 let (frame, monitors) = crate::wayland::niri::screen_report()?;
                 return Ok((frame.width, frame.height, frame.scale, Some(monitors)));
             }
+            if crate::wayland::is_wayland() && crate::wayland::umbriel_ipc::is_session() {
+                let (frame, monitors) = crate::wayland::umbriel_ipc::screen_report()?;
+                return Ok((frame.width, frame.height, frame.scale, Some(monitors)));
+            }
             if crate::wayland::is_wayland() {
                 // KWin and Mutter: the logical layout, the frame desktop
                 // capture and input use. The scale is the largest output's,
