@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.85.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.84.1...cua-driver-rs-v0.85.0) (2026-12-22)
+
+
+### Features
+
+* **cua-driver:** route Windows background hotkeys through classic menu shortcuts ([#10082](https://github.com/trycua/cua/issues/10082)) ([dbbf5c7](https://github.com/trycua/cua/commit/dbbf5c769f5103dcdf5b4622a2d573ac9e3e2fa8))
+
+
+### Bug Fixes
+
+* **cua-driver:** clean up cancelled Windows browser CIM query child ([#10102](https://github.com/trycua/cua/issues/10102)) ([61cef62](https://github.com/trycua/cua/commit/61cef62da4ea348e23a704ce94708c4b1db75f04))
+* **cua-driver:** clean up desktop capture scale on session end and align macOS docs ([#10080](https://github.com/trycua/cua/issues/10080)) ([20a5b65](https://github.com/trycua/cua/commit/20a5b65235aa3b592f7725014c950f1b76458bd8))
+* **cua-driver:** diagnose KWin desktop-entry binary-path mismatches ([#10088](https://github.com/trycua/cua/issues/10088)) ([392046c](https://github.com/trycua/cua/commit/392046cd418f0422dc2369f93c23a18289de05f0))
+* **cua-driver:** document which window a macOS menu command takes under a sheet ([#10065](https://github.com/trycua/cua/issues/10065)) ([5db8e94](https://github.com/trycua/cua/commit/5db8e94f8a1e8b2553474b320e0224bae7eb7b31))
+* **cua-driver:** keep the current wl_output mode for Wayland virtual pointers ([#10104](https://github.com/trycua/cua/issues/10104)) ([2e00507](https://github.com/trycua/cua/commit/2e00507cdc891124294ed44541682240366ae9ac)), closes [#8859](https://github.com/trycua/cua/issues/8859)
+* **cua-driver:** preserve pixel focus refusal details ([#10084](https://github.com/trycua/cua/issues/10084)) ([6e7d168](https://github.com/trycua/cua/commit/6e7d168d54413cd88dc575b16c7aa46bde9f486c))
+* **cua-driver:** refuse Linux input while the session screen is locked ([#10107](https://github.com/trycua/cua/issues/10107)) ([14cbde0](https://github.com/trycua/cua/commit/14cbde0157f529a660deda6ef305d22e8bc77a08)), closes [#8297](https://github.com/trycua/cua/issues/8297)
+* **cua-driver:** report missing or invalid WAYLAND_DISPLAY in Linux list_windows ([#10100](https://github.com/trycua/cua/issues/10100)) ([59f1528](https://github.com/trycua/cua/commit/59f15287c779cf62ea818407bad7d389c47fb9c5)), closes [#8729](https://github.com/trycua/cua/issues/8729)
+* **cua-driver:** restore and report foreground changes on isolated browser launch ([#10097](https://github.com/trycua/cua/issues/10097)) ([733a7a8](https://github.com/trycua/cua/commit/733a7a807373378092fd030753d2bdfd7b8db475)), closes [#9222](https://github.com/trycua/cua/issues/9222)
+* **cua-driver:** scope macOS background scroll keystrokes to the target window ([#10106](https://github.com/trycua/cua/issues/10106)) ([3202208](https://github.com/trycua/cua/commit/3202208783c150640df50fe95021ac1a7a6508e9))
+* **cua-driver:** skip X11 focus guard on Wayland element clicks and preserve dispatch deadline ([#10069](https://github.com/trycua/cua/issues/10069)) ([7848049](https://github.com/trycua/cua/commit/7848049eb09b3ae142dbf20c399b5724b82b93ad)), closes [#10004](https://github.com/trycua/cua/issues/10004)
+* **cua-driver:** support rotated outputs in Hyprland multi-monitor layouts ([#10089](https://github.com/trycua/cua/issues/10089)) ([2181eff](https://github.com/trycua/cua/commit/2181effe34254cd75172d6b63e2a0f0ec93e1c33)), closes [#8731](https://github.com/trycua/cua/issues/8731)
+* **hyprland-plugin:** allow foreground keys when target owns pointer constraint ([#10074](https://github.com/trycua/cua/issues/10074)) ([58dd648](https://github.com/trycua/cua/commit/58dd648227854db2053b035e2f1b855470b2082e))
+* **hyprland-plugin:** keep agent wl_seat bindings inert for XWayland ([#10079](https://github.com/trycua/cua/issues/10079)) ([ee78c6a](https://github.com/trycua/cua/commit/ee78c6a96968b7eca6c5803b396b6a12220df84f)), closes [#10071](https://github.com/trycua/cua/issues/10071)
+
+
+### Performance Improvements
+
+* **cua-driver:** downscale Windows frames from raw pixels with faster Lanczos3 ([#10101](https://github.com/trycua/cua/issues/10101)) ([a409ee0](https://github.com/trycua/cua/commit/a409ee06f0caffe33fde93357f8f9ec0b34c1c29)), closes [#9897](https://github.com/trycua/cua/issues/9897)
+
 ## [0.84.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.84.0...cua-driver-rs-v0.84.1) (2026-12-22)
 
 
