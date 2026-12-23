@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.86.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.85.1...cua-driver-rs-v0.86.0) (2026-12-23)
+
+
+### Features
+
+* **cua-driver:** add MCP browser targeting, focus policy and image defaults ([#10260](https://github.com/trycua/cua/issues/10260)) ([a01e6af](https://github.com/trycua/cua/commit/a01e6afd585107094433a5e19eac483d1bcbe04e))
+
+
+### Bug Fixes
+
+* **cua-driver:** bound and park macOS custom cursor theme repaints ([#10270](https://github.com/trycua/cua/issues/10270)) ([3333f37](https://github.com/trycua/cua/commit/3333f3756612aa2b9cd40cefc9afc6bf4bba5b10)), closes [#8345](https://github.com/trycua/cua/issues/8345)
+* **cua-driver:** correlate generic Wayland foreign toplevels to PIDs fail-closed ([#10254](https://github.com/trycua/cua/issues/10254)) ([8bfc6b3](https://github.com/trycua/cua/commit/8bfc6b311cf403fdc93af1467055a99d1f542f6d)), closes [#9668](https://github.com/trycua/cua/issues/9668)
+* **cua-driver:** index and click actionless macOS AXLink nodes ([#10277](https://github.com/trycua/cua/issues/10277)) ([be69a6f](https://github.com/trycua/cua/commit/be69a6faf0dee20491c30544bc90f36e6be56024)), closes [#9254](https://github.com/trycua/cua/issues/9254)
+* **cua-driver:** make macOS AX reveal scroll symmetric across clipped and long containers ([#10262](https://github.com/trycua/cua/issues/10262)) ([8bebb22](https://github.com/trycua/cua/commit/8bebb2273cf7df2986d5391889f88ca14e6bb1e8)), closes [#9387](https://github.com/trycua/cua/issues/9387)
+* **cua-driver:** report browser access and keep native input on target ([#10257](https://github.com/trycua/cua/issues/10257)) ([2316fd0](https://github.com/trycua/cua/commit/2316fd012b2e42c8d58df9a17c67915c29bf92a2))
+* **cua-driver:** report honest overlay availability for agent cursor tools ([#10274](https://github.com/trycua/cua/issues/10274)) ([12a2a30](https://github.com/trycua/cua/commit/12a2a305da71c42cf49c61e7b3fac557daba4c86)), closes [#8031](https://github.com/trycua/cua/issues/8031)
+* **cua-driver:** wait for macOS popup menu dismissal after set_value selection (CUA-5356) ([#10275](https://github.com/trycua/cua/issues/10275)) ([6c67bb0](https://github.com/trycua/cua/commit/6c67bb0bd8f63edc1dfef36d470bec1e339e86fc)), closes [#10211](https://github.com/trycua/cua/issues/10211)
+* **hyprland-plugin:** avoid mixed enum/int ternary in bind_seat capabilities ([#10255](https://github.com/trycua/cua/issues/10255)) ([43285cf](https://github.com/trycua/cua/commit/43285cfb613e240a9e3bc167256142edef98685b))
+
+
+### Performance Improvements
+
+* **cua-driver:** trim macOS action, window read and CLI startup latency ([#10263](https://github.com/trycua/cua/issues/10263)) ([7b34f85](https://github.com/trycua/cua/commit/7b34f85f82fc060773d036cebfbf6b8b3366f422))
+
 ## [0.85.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.85.0...cua-driver-rs-v0.85.1) (2026-12-23)
 
 
