@@ -88,6 +88,7 @@ pub struct WalkBudget {
     /// rows matching this query, counted by [`WalkBudget::observe_row`].
     query: Option<Query>,
     matched: usize,
+    rows_not_read: usize,
 }
 
 impl WalkBudget {
@@ -106,6 +107,7 @@ impl WalkBudget {
             stop: None,
             query: None,
             matched: 0,
+            rows_not_read: 0,
         }
     }
 
@@ -284,12 +286,19 @@ impl WalkBudget {
         self.stop == Some(WalkStop::AppUnresponsive)
     }
 
+    /// Record list rows the walk left unread because they are scrolled out of
+    /// view. That is not a stop: no larger budget would read them.
+    pub fn rows_not_read(&mut self, count: usize) {
+        self.rows_not_read += count;
+    }
+
     pub fn outcome(&self) -> WalkOutcome {
         WalkOutcome {
             timeout_ms: self.timeout_ms,
             stop: self.stop,
             nodes_visited: self.visited,
             nodes_pending: self.pending,
+            rows_not_read: self.rows_not_read,
             elapsed_ms: self
                 .started
                 .map_or(0, |started| started.elapsed().as_millis() as u64),
@@ -304,6 +313,8 @@ pub struct WalkOutcome {
     pub stop: Option<WalkStop>,
     pub nodes_visited: usize,
     pub nodes_pending: usize,
+    /// List rows scrolled out of view that the walk did not read.
+    pub rows_not_read: usize,
     pub elapsed_ms: u64,
 }
 
@@ -316,6 +327,7 @@ impl WalkOutcome {
             stop: Some(WalkStop::Timeout),
             nodes_visited: 0,
             nodes_pending: 0,
+            rows_not_read: 0,
             elapsed_ms: elapsed.as_millis() as u64,
         }
     }
@@ -333,6 +345,9 @@ impl WalkOutcome {
         structured["truncated"] = json!(self.truncated());
         if let Some(reason) = self.reason() {
             structured["truncation_reason"] = json!(reason);
+        }
+        if self.rows_not_read > 0 {
+            structured["rows_not_read"] = json!(self.rows_not_read);
         }
         structured["nodes_visited"] = json!(self.nodes_visited);
         structured["nodes_pending"] = json!(self.nodes_pending);
@@ -667,6 +682,21 @@ mod tests {
         assert!(structured.get("truncation_reason").is_none());
         assert_eq!(structured["nodes_visited"], 10);
         assert_eq!(structured["timeout_ms"], 60_000);
+    }
+
+    /// Rows left unread are reported on their own: the walk itself finished,
+    /// so it is not `truncated` and no larger budget is advised.
+    #[test]
+    fn unread_rows_are_reported_without_a_truncation() {
+        let mut budget = WalkBudget::new(60_000, 10);
+        assert!(budget.admit());
+        budget.rows_not_read(988);
+        let outcome = budget.outcome();
+        assert_eq!(outcome.note(), None);
+        let mut structured = json!({});
+        outcome.apply(&mut structured);
+        assert_eq!(structured["truncated"], false);
+        assert_eq!(structured["rows_not_read"], 988);
     }
 
     #[test]

@@ -40,7 +40,8 @@ fn def() -> &'static ToolDef {
         description: "Read a window's AX tree and screenshot. Cross-check virtualized rows against the image. \
             Prefer element_token `<snapshot_id>:N` for row [N]. A new tree replaces this session's \
             tokens for that window. Use `since:\"latest\"` for changes or `query` to narrow a large \
-            tree. Truncated results are partial.\n\
+            tree. Truncated results are partial. rows_not_read counts list rows scrolled out of view. \
+            Scroll or use `query` to reach them.\n\
             \n\
             For window_id_not_found with stale_pid_alive=false refresh both IDs via list_windows. \
             window_owner_pid_mismatch gives owner_pid (Open/Save panels may have another owner). For \
@@ -403,6 +404,11 @@ impl Tool for GetWindowStateTool {
         });
         let (tree_result, prepared_snapshot) = if want_tree {
             let q = query.clone();
+            // An ordinary read lists what the window shows. A search, a full
+            // read and `verify_state` also need the rows scrolled out of view.
+            let read_hidden_rows = view.full_output
+                || observation_only
+                || q.as_deref().is_some_and(|q| !q.trim().is_empty());
             // `timeout_ms` bounds the walk itself: it returns the partial tree
             // when the budget runs out. The outer deadline is only a backstop
             // for an AX call that ignores the per-element messaging timeout
@@ -415,6 +421,7 @@ impl Tool for GetWindowStateTool {
                     max_depth,
                     cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements),
                     true,
+                    read_hidden_rows,
                 );
                 let payload = crate::ax::snapshot::AxSnapshot::from_nodes(&tree.nodes);
                 (tree, payload)
