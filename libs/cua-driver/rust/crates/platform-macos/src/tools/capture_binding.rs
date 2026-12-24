@@ -195,18 +195,7 @@ fn live_action_dimensions(target: &CaptureTarget) -> Result<NativeActionDimensio
                     "native window identity changed after capture",
                 ));
             }
-            let png = crate::capture::screenshot_window_bytes(window_id).map_err(|error| {
-                capture_error(
-                    "capture_target_mismatch",
-                    format!("live window capture failed: {error}"),
-                )
-            })?;
-            crate::capture::png_dimensions(&png).map_err(|error| {
-                capture_error(
-                    "capture_target_mismatch",
-                    format!("live window dimensions failed: {error}"),
-                )
-            })?
+            live_window_dimensions(window_id)?
         }
         CaptureTarget::PrimaryDesktop => {
             let (width, height, _) =
@@ -225,6 +214,26 @@ fn live_action_dimensions(target: &CaptureTarget) -> Result<NativeActionDimensio
     };
     NativeActionDimensions::new(width, height)
         .map_err(|error| capture_error("capture_target_mismatch", error))
+}
+
+/// The window's native pixel size now: computed when that is certain, else
+/// measured from a capture.
+fn live_window_dimensions(window_id: u32) -> Result<(u32, u32), ToolResult> {
+    if let Some(frame) = crate::capture::computed_window_frame(window_id) {
+        return Ok((frame.width, frame.height));
+    }
+    let image = crate::capture::screenshot_window_image(window_id).map_err(|error| {
+        capture_error(
+            "capture_target_mismatch",
+            format!("live window capture failed: {error}"),
+        )
+    })?;
+    image.dimensions().map_err(|error| {
+        capture_error(
+            "capture_target_mismatch",
+            format!("live window dimensions failed: {error}"),
+        )
+    })
 }
 
 fn scale_transform(
@@ -475,5 +484,29 @@ mod tests {
                 &service.binding_from_args(&args).unwrap()
             )
             .is_err());
+    }
+
+    #[test]
+    fn a_window_that_is_gone_or_owned_by_another_app_is_refused() {
+        let gone = CaptureTarget::Window {
+            pid: std::process::id(),
+            window_id: u64::from(u32::MAX),
+        };
+        // This test process owns no window, so any listed one is foreign.
+        let foreign = crate::windows::all_windows_any_layer()
+            .first()
+            .map(|window| CaptureTarget::Window {
+                pid: std::process::id(),
+                window_id: u64::from(window.window_id),
+            });
+        for target in [Some(gone), foreign].into_iter().flatten() {
+            assert_eq!(
+                live_action_dimensions(&target)
+                    .unwrap_err()
+                    .structured_content
+                    .unwrap()["code"],
+                "capture_target_mismatch"
+            );
+        }
     }
 }

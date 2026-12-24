@@ -897,8 +897,16 @@ pub(crate) fn window_at_point_below(x: f64, y: f64, below_window: u32) -> Option
 /// in WindowServer. Finder's inline rename field is such a window: a separate
 /// small window whose AX element names only the application as its parent, so
 /// WindowServer is the only place that links it back to its Finder window.
-/// `None` means no parent (a top-level window) or the query is unavailable.
+/// `None` means no parent (a top-level window) or the query is unavailable;
+/// [`query_window_parent`] tells the two apart.
 pub fn window_parent_id(window_id: u32) -> Option<u32> {
+    query_window_parent(window_id).flatten()
+}
+
+/// [`window_parent_id`] for callers that must not read a failed query as "no
+/// parent": `Some(None)` is a window WindowServer reports without a parent,
+/// `None` means the query is unavailable or did not return the window.
+pub(crate) fn query_window_parent(window_id: u32) -> Option<Option<u32>> {
     type QueryWindows = unsafe extern "C" fn(u32, *const c_void, u32) -> *const c_void;
     type CopyWindows = unsafe extern "C" fn(*const c_void) -> *const c_void;
     type Advance = unsafe extern "C" fn(*const c_void) -> bool;
@@ -927,7 +935,7 @@ pub fn window_parent_id(window_id: u32) -> Option<u32> {
         let mut parent = None;
         while advance(iterator) {
             if window_of(iterator) == window_id {
-                parent = Some(parent_of(iterator)).filter(|id| *id != 0);
+                parent = Some(Some(parent_of(iterator)).filter(|id| *id != 0));
                 break;
             }
         }

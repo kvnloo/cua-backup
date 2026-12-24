@@ -105,22 +105,34 @@ pub fn validate_capture_frame(
     }
 }
 
-/// Resolve `window_id`'s screen origin and capture scale. Blocking: enumerates
-/// CGWindowList and takes one window capture to measure the scale.
+/// Resolve `window_id`'s screen origin and capture scale. Blocking: reads the
+/// window from WindowServer, and takes one capture when the scale does not
+/// follow from that read alone.
 pub fn resolve_window_px_frame(window_id: u32) -> Result<WindowPxFrame, PxFrameError> {
+    // The computed scale comes from the display, not from pixels, so there is
+    // no capture of another surface to pair with these bounds and nothing for
+    // `validate_capture_frame` to check. Sheets, panels and every other window
+    // where a capture can disagree with the bounds (#2237, #9254) are measured
+    // below instead.
+    if let Some(frame) = crate::capture::computed_window_frame(window_id) {
+        return Ok(WindowPxFrame {
+            bounds: frame.bounds,
+            scale: frame.scale,
+        });
+    }
+    measure_window_px_frame(window_id)
+}
+
+/// Prove the frame with a real capture of the window.
+fn measure_window_px_frame(window_id: u32) -> Result<WindowPxFrame, PxFrameError> {
     let bounds = crate::windows::window_bounds_by_id(window_id)
         .filter(|b| b.width > 0.0 && b.height > 0.0)
         .ok_or(PxFrameError::WindowNotFound { window_id })?;
     // A window-local point is meaningful only when the current capture proves
     // the same frame and scale. Never guess 1× on capture failure.
-    let png = crate::capture::screenshot_window_bytes(window_id).map_err(|e| {
-        PxFrameError::CaptureUnavailable {
-            window_id,
-            reason: e.to_string(),
-        }
-    })?;
-    let (pw, ph) =
-        crate::capture::png_dimensions(&png).map_err(|e| PxFrameError::CaptureUnavailable {
+    let (pw, ph) = crate::capture::screenshot_window_image(window_id)
+        .and_then(|image| image.dimensions())
+        .map_err(|e| PxFrameError::CaptureUnavailable {
             window_id,
             reason: e.to_string(),
         })?;
@@ -293,6 +305,16 @@ mod tests {
             validate_capture_frame(55, &bounds, 1920, 960),
             Err(PxFrameError::FrameMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn a_window_that_does_not_exist_is_refused_before_any_capture() {
+        assert_eq!(
+            resolve_window_px_frame(u32::MAX).unwrap_err(),
+            PxFrameError::WindowNotFound {
+                window_id: u32::MAX
+            }
+        );
     }
 
     /// Locks the exact regression: a stale window_id used to fall through to
