@@ -288,6 +288,26 @@ change the gap. An explicit `type_text` `delay_ms` still applies on top of it.
   load. Read the field back after typing before relying on a low value for a
   new target. The 2 ms floor exists because `0` posts events with no gap at all.
 
+## Waits around a background pixel click (macOS)
+
+Before a background pixel left click, the driver asks the target app whether
+it is active. If the app confirms it, the driver sends the events of the click
+without the fixed waits between them. If not, the driver waits as before. The
+question is asked before the first event, so no event is ever sent twice.
+
+After a click without those waits, only an action that needs a wait pays for
+it:
+
+- `type_text` and `press_key` wait up to 500 ms for the clicked text field to
+  report the keyboard focus. This applies when the click had a `window_id`.
+- A wheel event, a window or display screenshot, and keys for anything but a
+  text field start no sooner than 165 ms after the click.
+- A click starts no sooner than 165 ms after the last key or wheel event.
+
+Set `CUA_DRIVER_INPUT_PACING=fixed` at trusted launch to always use the fixed
+waits. `EmbeddedCuaDriverHost` admits this variable too. Linux and Windows
+ignore it.
+
 ## The `screencapture` fallback (macOS)
 
 When ScreenCaptureKit cannot capture a window, the driver can fall back to

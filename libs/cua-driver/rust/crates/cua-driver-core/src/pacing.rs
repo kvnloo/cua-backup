@@ -127,6 +127,72 @@ pub fn wait_until_stable(
     }
 }
 
+/// Host opt-out: `CUA_DRIVER_INPUT_PACING=fixed` sleeps every wait of
+/// [`confirm_within`] in full, as if no state could ever be confirmed.
+pub const FIXED_WAITS_ENV: &str = "CUA_DRIVER_INPUT_PACING";
+
+fn fixed_waits_from_raw(raw: Option<&str>) -> bool {
+    raw.is_some_and(|value| value.trim().eq_ignore_ascii_case("fixed"))
+}
+
+/// Whether the host asked for the fixed waits (see [`FIXED_WAITS_ENV`]).
+pub fn fixed_waits() -> bool {
+    static FIXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FIXED.get_or_init(|| fixed_waits_from_raw(std::env::var(FIXED_WAITS_ENV).ok().as_deref()))
+}
+
+/// First gap between two reads of [`confirm_within`]; it doubles up to
+/// [`CONFIRM_POLL_MAX`].
+const CONFIRM_POLL_MIN: Duration = Duration::from_micros(250);
+const CONFIRM_POLL_MAX: Duration = Duration::from_millis(4);
+
+/// Block until `ready()` reads true, for at most `cap`. Returns whether it
+/// did. When it never does, the caller has waited the whole `cap`, exactly as
+/// the fixed wait it replaces. Callers pick their event gaps from the answer,
+/// before any event is sent, so falling back never sends an event twice.
+pub fn confirm_within(cap: Duration, ready: impl FnMut() -> bool) -> bool {
+    let started = std::time::Instant::now();
+    confirm_with(
+        cap,
+        fixed_waits(),
+        ready,
+        || started.elapsed(),
+        std::thread::sleep,
+    )
+}
+
+/// [`confirm_within`] for a wait that was never a fixed one: it reads the
+/// state in every mode.
+pub fn poll_within(cap: Duration, ready: impl FnMut() -> bool) -> bool {
+    let started = std::time::Instant::now();
+    confirm_with(cap, false, ready, || started.elapsed(), std::thread::sleep)
+}
+
+fn confirm_with(
+    cap: Duration,
+    fixed: bool,
+    mut ready: impl FnMut() -> bool,
+    mut now: impl FnMut() -> Duration,
+    mut sleep: impl FnMut(Duration),
+) -> bool {
+    if fixed {
+        sleep(cap);
+        return false;
+    }
+    let mut poll = CONFIRM_POLL_MIN;
+    loop {
+        if ready() {
+            return true;
+        }
+        let left = cap.saturating_sub(now());
+        if left.is_zero() {
+            return false;
+        }
+        sleep(poll.min(left));
+        poll = (poll * 2).min(CONFIRM_POLL_MAX);
+    }
+}
+
 /// Gap between synthesized key events, in milliseconds.
 pub const KEY_GAP_ENV: &str = "CUA_DRIVER_KEY_GAP_MS";
 
@@ -331,6 +397,47 @@ mod tests {
             MAX_WEBKIT_SETTLE_CAP
         );
         assert_eq!(webkit_settle_cap_from_raw(Some("x")), ms(800));
+    }
+
+    /// Fake-clock run: whether the state was confirmed, and the time spent.
+    fn confirm(cap: u64, ready_at: Option<u64>, fixed: bool) -> (bool, Duration) {
+        let t = Cell::new(Duration::ZERO);
+        let confirmed = confirm_with(
+            ms(cap),
+            fixed,
+            || ready_at.is_some_and(|at| t.get() >= ms(at)),
+            || t.get(),
+            |d| t.set(t.get() + d),
+        );
+        (confirmed, t.get())
+    }
+
+    #[test]
+    fn a_confirmed_state_ends_the_wait() {
+        assert_eq!(confirm(50, Some(0), false), (true, Duration::ZERO));
+        let (confirmed, spent) = confirm(50, Some(3), false);
+        assert!(confirmed);
+        assert!(spent >= ms(3) && spent < ms(8), "{spent:?}");
+    }
+
+    #[test]
+    fn an_unconfirmed_state_costs_the_whole_fixed_wait() {
+        assert_eq!(confirm(50, None, false), (false, ms(50)));
+        assert_eq!(confirm(0, None, false), (false, Duration::ZERO));
+    }
+
+    #[test]
+    fn a_state_that_shows_at_the_cap_still_counts() {
+        assert_eq!(confirm(50, Some(50), false), (true, ms(50)));
+    }
+
+    #[test]
+    fn fixed_waits_sleep_in_full_and_confirm_nothing() {
+        assert_eq!(confirm(50, Some(0), true), (false, ms(50)));
+        assert!(fixed_waits_from_raw(Some(" Fixed\n")));
+        for raw in [None, Some(""), Some("0"), Some("fast")] {
+            assert!(!fixed_waits_from_raw(raw), "{raw:?}");
+        }
     }
 
     /// Fake clock: `sleep` advances it, `ready` flips at `ready_at`.

@@ -551,7 +551,7 @@ fn format_pixel_click_message(
 
 /// Roles whose click means "put the caret here" rather than "activate". AppKit
 /// advertises no `AXPress` on any of them.
-fn is_text_entry_role(role: &str) -> bool {
+pub(crate) fn is_text_entry_role(role: &str) -> bool {
     matches!(
         role,
         "AXTextField"
@@ -1974,6 +1974,9 @@ impl super::backend::Native {
                         clicked.screen_x,
                         clicked.screen_y,
                     );
+                }
+                if let Some(wid) = window_id.filter(|_| !fg && button_str == "left") {
+                    crate::input::order::note_click(pid, wid, (clicked.screen_x, clicked.screen_y));
                 }
                 let target = if route == PixelClickRoute::ForegroundHid {
                     format!(

@@ -425,6 +425,7 @@ pub fn scroll_wheel_desktop(
         let event = unsafe { CGEvent::from_ptr(event_ref) };
         super::source::stamp_agent_event(&event);
         dispatch_mouse_event(PostRoute::Hid, 0, &event);
+        super::order::KEY_OR_WHEEL.note();
     }
     Ok(())
 }
@@ -692,12 +693,39 @@ pub fn prepare_background_pixel_click(pid: i32, wid: u32) -> bool {
     // again, so the user's typing was dropped until they clicked it.
     let activated =
         crate::input::skylight::activate_without_raise_with(pid as libc::pid_t, wid, false);
-    // Match Swift's settle interval so AppKit updates its active/key-window
-    // routing before the mouseMoved + primer + target stream arrives.
     if activated {
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        cua_driver_core::pacing::confirm_within(BACKGROUND_ACTIVATION_SETTLE, || {
+            app_reports_active(pid)
+        });
     }
     activated
+}
+
+/// Longest wait for AppKit to update its active/key-window routing before the
+/// mouseMoved + primer + target stream (Swift's fixed settle interval).
+const BACKGROUND_ACTIVATION_SETTLE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// How long one accessibility read of the target may take, so a hung app
+/// costs about the fixed wait and no more.
+const ACTIVE_READ_TIMEOUT_SECONDS: f32 = 0.05;
+
+/// Whether `pid` says it is the active app. The app answers on its main
+/// thread, so `true` means it has finished handling its activation.
+fn app_reports_active(pid: i32) -> bool {
+    use crate::ax::bindings::{
+        copy_bool_attr, AXUIElementCreateApplication, AXUIElementSetMessagingTimeout,
+    };
+    // SAFETY: `app` is checked for null and released once.
+    unsafe {
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return false;
+        }
+        let _ = AXUIElementSetMessagingTimeout(app, ACTIVE_READ_TIMEOUT_SECONDS);
+        let active = copy_bool_attr(app, "AXFrontmost");
+        core_foundation::base::CFRelease(app as core_foundation::base::CFTypeRef);
+        active == Some(true)
+    }
 }
 
 /// Event kinds in the pure route plan for the Chromium-compatible background
@@ -759,12 +787,11 @@ fn window_location_is_window_local() -> bool {
 
 /// Settle after the route's stamped `mouseMoved`, so the target updates its
 /// cursor state before the primer (Swift `MouseInput.swift`, v0.1: "one
-/// frame+ after mouseMoved"). Not bisected.
+/// frame+ after mouseMoved"). Skipped for a target that reports itself active.
 const CHROMIUM_MOVE_SETTLE_MS: u64 = 15;
-/// Gap between the off-screen primer and the target pair, so Chromium sees
-/// two gestures rather than one run-on (Swift `MouseInput.swift`, v0.1:
-/// "≥1 frame"). The bound is one frame; this keeps Swift's margin, since it
-/// was never bisected on Chrome, Electron and GPUI.
+/// Gap between the off-screen primer and the target pair, for a target that
+/// does not report itself active. An active one takes its events in the order
+/// they were posted, so the primer is spent when the target pair arrives.
 const CHROMIUM_PRIMER_GAP_MS: u64 = 100;
 
 impl ChromiumClickRouteStep {
@@ -775,16 +802,20 @@ impl ChromiumClickRouteStep {
     }
 }
 
+/// The background click: a move, an off-screen primer and the click itself.
+/// `active` drops the gaps between the events, never an event.
 fn chromium_click_route_plan(
     screen_x: f64,
     screen_y: f64,
     win_local_x: f64,
     win_local_y: f64,
     count: usize,
+    active: bool,
 ) -> Vec<ChromiumClickRouteStep> {
     let screen_target = (screen_x, screen_y);
     let local_target = (win_local_x, win_local_y);
     let off_screen = (-1.0, -1.0);
+    let gap = |fixed_ms: u64| if active { 0 } else { fixed_ms };
     let mut steps = vec![
         ChromiumClickRouteStep {
             kind: ChromiumClickEventKind::Move,
@@ -795,7 +826,7 @@ fn chromium_click_route_plan(
             phase: 2,
             button_number: 0,
             subtype: 3,
-            delay_after_ms: CHROMIUM_MOVE_SETTLE_MS,
+            delay_after_ms: gap(CHROMIUM_MOVE_SETTLE_MS),
         },
         ChromiumClickRouteStep {
             kind: ChromiumClickEventKind::Down,
@@ -806,7 +837,7 @@ fn chromium_click_route_plan(
             phase: 1,
             button_number: 0,
             subtype: 3,
-            delay_after_ms: 1,
+            delay_after_ms: gap(1),
         },
         ChromiumClickRouteStep {
             kind: ChromiumClickEventKind::Up,
@@ -817,7 +848,7 @@ fn chromium_click_route_plan(
             phase: 2,
             button_number: 0,
             subtype: 3,
-            delay_after_ms: CHROMIUM_PRIMER_GAP_MS,
+            delay_after_ms: gap(CHROMIUM_PRIMER_GAP_MS),
         },
     ];
 
@@ -833,7 +864,7 @@ fn chromium_click_route_plan(
             phase: 3,
             button_number: 0,
             subtype: 3,
-            delay_after_ms: 1,
+            delay_after_ms: gap(1),
         });
         steps.push(ChromiumClickRouteStep {
             kind: ChromiumClickEventKind::Up,
@@ -844,7 +875,7 @@ fn chromium_click_route_plan(
             phase: 3,
             button_number: 0,
             subtype: 3,
-            delay_after_ms: if pair_index < click_pairs { 80 } else { 0 },
+            delay_after_ms: if pair_index < click_pairs { gap(80) } else { 0 },
         });
     }
     steps
@@ -971,8 +1002,18 @@ fn click_at_xy_chromium_if(
     modifiers: &[&str],
     still_target: &dyn Fn() -> bool,
 ) -> anyhow::Result<bool> {
-    let route_plan = chromium_click_route_plan(screen_x, screen_y, win_local_x, win_local_y, count);
-    post_background_click_route_plan_if(pid, wid, route_plan, modifiers, still_target)
+    let active = !cua_driver_core::pacing::fixed_waits() && app_reports_active(pid);
+    if active {
+        super::order::KEY_OR_WHEEL.keep_distance();
+    }
+    let route_plan =
+        chromium_click_route_plan(screen_x, screen_y, win_local_x, win_local_y, count, active);
+    let posted =
+        post_background_click_route_plan_if(pid, wid, route_plan, modifiers, still_target)?;
+    if active && posted {
+        super::order::FAST_CLICK.note();
+    }
+    Ok(posted)
 }
 
 fn post_background_click_route_plan_if(
@@ -2141,6 +2182,7 @@ pub fn scroll_wheel_at_xy(
     // nested overflow scroller then receives the wheel nowhere even though
     // the event is successfully posted to the target pid.
     let primer_source = super::source::agent_event_source()?;
+    super::order::FAST_CLICK.keep_distance();
     Dispatch::current().admit()?;
     post_mouse_moved_primer(
         pid,
@@ -2201,6 +2243,7 @@ pub fn scroll_wheel_at_xy(
         // the public path lands on AppKit/WKWebView. Mouse-class → no auth envelope.
         crate::input::skylight::post_to_pid(pid as libc::pid_t, event_ptr, false);
         event.post_to_pid(pid as libc::pid_t);
+        super::order::KEY_OR_WHEEL.note();
     }
     Ok(())
 }
@@ -2512,12 +2555,32 @@ mod tests {
         );
     }
 
+    /// An active target gets the same events in the same order, back to back.
+    #[test]
+    fn a_click_on_an_active_target_drops_every_wait_and_no_event() {
+        for count in [1, 2] {
+            let plan =
+                |active| chromium_click_route_plan(564.0, 504.0, 394.0, 310.0, count, active);
+            let fixed = plan(false);
+            let without_waits: Vec<_> = fixed
+                .iter()
+                .map(|step| ChromiumClickRouteStep {
+                    delay_after_ms: 0,
+                    ..*step
+                })
+                .collect();
+            assert_eq!(plan(true), without_waits);
+            let waits: u64 = fixed.iter().map(|step| step.delay_after_ms).sum();
+            assert!(waits >= 115, "an unconfirmed click keeps its waits");
+        }
+    }
+
     /// The recheck in `click_at_xy_chromium_if` runs once, after both primers
     /// and before any button event at the target point.
     #[test]
     fn background_route_rechecks_the_target_once_before_its_first_down() {
         for count in [1, 2] {
-            let plan = chromium_click_route_plan(564.0, 504.0, 394.0, 310.0, count);
+            let plan = chromium_click_route_plan(564.0, 504.0, 394.0, 310.0, count, false);
             let first: Vec<usize> = plan
                 .iter()
                 .enumerate()
@@ -2550,7 +2613,7 @@ mod tests {
         assert_eq!((screen_x, screen_y), (564.0, 504.0));
         assert_eq!((local_x, local_y), capture_local);
 
-        let plan = chromium_click_route_plan(screen_x, screen_y, local_x, local_y, 1);
+        let plan = chromium_click_route_plan(screen_x, screen_y, local_x, local_y, 1, false);
         assert_eq!(
             plan,
             vec![

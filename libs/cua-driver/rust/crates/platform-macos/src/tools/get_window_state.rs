@@ -253,6 +253,7 @@ impl super::backend::Native {
         // ScreenCaptureKit and the accessibility walk use independent system
         // services, and the read otherwise pays for them one after the other.
         let prefetched_capture = prefetch_capture(should_capture, want_tree, move || {
+            crate::input::order::FAST_CLICK.keep_distance();
             crate::capture::screenshot_window_image(window_id)
         });
         let (tree_result, prepared_snapshot) = if want_tree {
@@ -338,6 +339,7 @@ impl super::backend::Native {
                         .ok_or(super::px_frame::PxFrameError::WindowNotFound { window_id })?;
                     let (raw, orig_w, orig_h, scale) =
                         verified_capture(window_id, prefetched_raw, &bounds, || {
+                            crate::input::order::FAST_CLICK.keep_distance();
                             crate::capture::screenshot_window_image(window_id)
                         })?;
                     // Published after the join, while this call still holds its

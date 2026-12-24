@@ -452,6 +452,7 @@ fn post_hid_key(event: &CGEvent) {
         return;
     }
     event.post(core_graphics::event::CGEventTapLocation::HID);
+    super::order::KEY_OR_WHEEL.note();
 }
 
 /// Test seam for [`post_hid_key`]: while a [`hid_sink::Capture`] is live on
@@ -908,6 +909,7 @@ fn prepare_keyboard_event(pid: i32, event: &CGEvent) -> impl FnOnce() + '_ {
             Some(post) => unsafe { post(pid as libc::pid_t, event_ptr) },
             None => event.post_to_pid(pid as libc::pid_t),
         }
+        super::order::KEY_OR_WHEEL.note();
     }
 }
 

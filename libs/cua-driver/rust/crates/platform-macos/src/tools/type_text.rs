@@ -1758,6 +1758,7 @@ fn type_text_blocking(
             }
         }
     } else {
+        crate::input::order::await_field(pid, route.window_id);
         None
     };
     let route = KeyboardRoute {
