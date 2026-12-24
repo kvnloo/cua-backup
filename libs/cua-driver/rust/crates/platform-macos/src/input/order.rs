@@ -11,8 +11,9 @@
 //!   they lose their first letters or go to the field focused before.
 //! - Where no state can be read, the two actions keep the distance in time
 //!   that the fixed waits gave them: a click after keys or wheel events, and
-//!   a wheel event, a screenshot, or keys for anything but a text field after
-//!   a click.
+//!   a wheel event, a screenshot, a tree read, or keys for anything but a text
+//!   field after a click.
+//! - Any other background action starts no sooner than a click used to return.
 //!
 //! Only the action that needs a wait pays for it.
 
@@ -105,6 +106,9 @@ fn field_has_focus(pid: i32, press: Press) -> Option<bool> {
 /// What the fixed waits of a background click add up to (50 + 15 + 100 ms).
 const DISTANCE: Duration = Duration::from_millis(165);
 
+/// How long a background click used to wait after its last event.
+pub(crate) const SETTLE: Duration = Duration::from_millis(50);
+
 /// When the driver last posted an event of one kind, to any app.
 pub(crate) struct LastPost(Mutex<Option<Instant>>);
 
@@ -121,17 +125,31 @@ impl LastPost {
 
     /// Sleep for what is left of [`DISTANCE`] since the last such event.
     pub(crate) fn keep_distance(&self) {
-        let last = *self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let left = distance_left(last, Instant::now());
+        self.sleep_until(DISTANCE);
+    }
+
+    /// Sleep for what is left of [`SETTLE`] since the last such event.
+    pub(crate) fn settle(&self) {
+        self.sleep_until(SETTLE);
+    }
+
+    fn sleep_until(&self, distance: Duration) {
+        let left = self.left(distance);
         if !left.is_zero() {
             std::thread::sleep(left);
         }
     }
+
+    /// What is left of `distance` since the last such event.
+    pub(crate) fn left(&self, distance: Duration) -> Duration {
+        let last = *self.0.lock().unwrap_or_else(|e| e.into_inner());
+        time_left(last, distance, Instant::now())
+    }
 }
 
-fn distance_left(last: Option<Instant>, now: Instant) -> Duration {
+fn time_left(last: Option<Instant>, distance: Duration, now: Instant) -> Duration {
     last.map_or(Duration::ZERO, |last| {
-        DISTANCE.saturating_sub(now.duration_since(last))
+        distance.saturating_sub(now.duration_since(last))
     })
 }
 
@@ -159,9 +177,10 @@ mod tests {
     fn the_distance_counts_from_the_last_event() {
         let last = Instant::now();
         let ms = Duration::from_millis;
-        assert_eq!(distance_left(None, last), ms(0));
-        assert_eq!(distance_left(Some(last), last), ms(165));
-        assert_eq!(distance_left(Some(last), last + ms(100)), ms(65));
-        assert_eq!(distance_left(Some(last), last + ms(500)), ms(0));
+        let left = |last, now| time_left(last, DISTANCE, now);
+        assert_eq!(left(None, last), ms(0));
+        assert_eq!(left(Some(last), last), ms(165));
+        assert_eq!(left(Some(last), last + ms(100)), ms(65));
+        assert_eq!(left(Some(last), last + ms(500)), ms(0));
     }
 }

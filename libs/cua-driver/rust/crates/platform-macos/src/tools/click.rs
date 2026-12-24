@@ -954,12 +954,19 @@ pub(super) async fn restore_user_focus_after_background_pixel(
     prior_front: Option<i32>,
     prior_key_wid: Option<u32>,
     window_id: Option<u32>,
-    focus_without_raise: bool,
+    activation: crate::input::mouse::BackgroundActivation,
 ) {
     if prior_front == Some(pid) {
         return;
     }
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // A target that confirmed its activation has made whatever change the
+    // focus record causes, so the frontmost app can be read right away. The
+    // next action keeps the distance this wait gave it.
+    if activation.confirmed {
+        crate::input::order::FAST_CLICK.note();
+    } else {
+        tokio::time::sleep(crate::input::order::SETTLE).await;
+    }
     let reactivated = if let Some(previous_pid) = background_pixel_restore_pid(
         PixelActivationPolicy::AllowTargetWithoutRaise,
         prior_front,
@@ -986,7 +993,7 @@ pub(super) async fn restore_user_focus_after_background_pixel(
     if let (Some(previous_pid), Some(wid)) = (prior_front, window_id) {
         let key_moved = user_focus_needs_restore(
             reactivated,
-            focus_without_raise,
+            activation.posted,
             crate::input::skylight::key_focus_pid(),
             previous_pid,
         );
@@ -1707,7 +1714,7 @@ impl super::backend::Native {
         // is required by Chromium gates and remote-HID proxies such as
         // iPhone Mirroring. Re-pin after the focus record because changing
         // AppKit active state can disturb overlay ordering.
-        let focus_without_raise =
+        let focus_activation =
             if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise {
                 let wid = window_id.expect("activation policy requires window_id");
                 match spawn_blocking(move || {
@@ -1715,15 +1722,17 @@ impl super::backend::Native {
                 })
                 .await
                 {
-                    Ok(activated) => {
-                        if !activated && crate::input::skylight::windowserver_connection_invalid() {
+                    Ok(activation) => {
+                        if !activation.posted
+                            && crate::input::skylight::windowserver_connection_invalid()
+                        {
                             return super::windowserver_connection_refusal(pid, Some(wid));
                         }
                         crate::cursor::overlay::send_command(
                             cursor_key.clone(),
                             cursor_overlay::OverlayCommand::PinAbove(wid as u64),
                         );
-                        activated
+                        activation
                     }
                     Err(error) => {
                         return ToolResult::error(format!(
@@ -1732,7 +1741,7 @@ impl super::backend::Native {
                     }
                 }
             } else {
-                false
+                Default::default()
             };
 
         // Pulse only after the activation settle so it visually coincides
@@ -1945,7 +1954,7 @@ impl super::backend::Native {
                 prior_front,
                 prior_key_wid,
                 window_id,
-                focus_without_raise,
+                focus_activation,
             )
             .await;
         }
@@ -1990,7 +1999,7 @@ impl super::backend::Native {
                     "path": super::pixel_route::path_label(route),
                     "verified": false,
                     "effect": "unverifiable",
-                    "focus_without_raise": focus_without_raise
+                    "focus_without_raise": focus_activation.posted
                 });
                 changes.result(
                     format_pixel_click_message(

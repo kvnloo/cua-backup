@@ -59,6 +59,18 @@ macro_rules! once {
     };
 }
 
+/// The gap [`MOUSE_PRIMER_ENV`] or [`CLICK_GAP_ENV`] asks for when the target is
+/// confirmed ready: the host's own value if it set one, otherwise none.
+pub fn confirmed_mouse_gap(name: &str) -> Duration {
+    confirmed_mouse_gap_from_raw(std::env::var(name).ok().as_deref())
+}
+
+fn confirmed_mouse_gap_from_raw(raw: Option<&str>) -> Duration {
+    parse_ms(raw).map_or(Duration::ZERO, |gap| {
+        gap.clamp(MIN_MOUSE_GAP, MAX_MOUSE_GAP)
+    })
+}
+
 // Keep independent caches. A protected click and a foreground click can
 // run in either order in the same host. Explicit host timings win in both.
 fn mouse_timing(
@@ -397,6 +409,14 @@ mod tests {
             MAX_WEBKIT_SETTLE_CAP
         );
         assert_eq!(webkit_settle_cap_from_raw(Some("x")), ms(800));
+    }
+
+    #[test]
+    fn a_confirmed_target_needs_no_gap_unless_the_host_set_one() {
+        assert_eq!(confirmed_mouse_gap_from_raw(None), Duration::ZERO);
+        assert_eq!(confirmed_mouse_gap_from_raw(Some("x")), Duration::ZERO);
+        assert_eq!(confirmed_mouse_gap_from_raw(Some("20")), ms(20));
+        assert_eq!(confirmed_mouse_gap_from_raw(Some("9999")), MAX_MOUSE_GAP);
     }
 
     /// Fake-clock run: whether the state was confirmed, and the time spent.

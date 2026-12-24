@@ -263,6 +263,7 @@ impl super::backend::Native {
             // for an AX call that ignores the per-element messaging timeout
             // (dropping a spawn_blocking JoinHandle cannot cancel it).
             let walk_future = tokio::task::spawn_blocking(move || {
+                crate::input::order::FAST_CLICK.keep_distance();
                 let tree = crate::ax::tree::walk_tree_with_web_content(
                     pid,
                     Some((window_id, owner)),

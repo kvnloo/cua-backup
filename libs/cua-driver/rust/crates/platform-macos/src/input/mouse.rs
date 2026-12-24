@@ -676,29 +676,37 @@ fn click_at_xy_inner_if(
 /// this call while cursor-overlay repinning was incomplete. Callers should
 /// re-pin their overlay after this returns, then post the click sequence.
 ///
-/// Returns whether the private focus-without-raise recipe succeeded. Event
-/// posting remains best-effort when the private APIs are unavailable.
-pub fn prepare_background_pixel_click(pid: i32, wid: u32) -> bool {
+/// Event posting remains best-effort when the private APIs are unavailable.
+pub fn prepare_background_pixel_click(pid: i32, wid: u32) -> BackgroundActivation {
+    super::order::FAST_CLICK.settle();
     // No AppKit transition is needed when the exact target already has
     // both WindowServer and AX focus. Never infer this from the pid alone.
     if crate::input::skylight::key_focus_pid() == Some(pid)
         && crate::input::skylight::front_process_matches(pid, wid) == Some(true)
         && crate::ax::bindings::focused_window_id_of_pid(pid).is_some_and(|w| w.own == wid)
     {
-        return false;
+        return BackgroundActivation::default();
     }
     // Post only the focus record to the target. The defocus record to the
     // current front process made the user's key window resign key, and
     // re-activating that process afterwards did not make the window key
     // again, so the user's typing was dropped until they clicked it.
-    let activated =
+    let posted =
         crate::input::skylight::activate_without_raise_with(pid as libc::pid_t, wid, false);
-    if activated {
-        cua_driver_core::pacing::confirm_within(BACKGROUND_ACTIVATION_SETTLE, || {
-            app_reports_active(pid)
+    let confirmed = posted
+        && cua_driver_core::pacing::confirm_within(BACKGROUND_ACTIVATION_SETTLE, || {
+            app_reports_active(pid) == Some(true)
         });
-    }
-    activated
+    BackgroundActivation { posted, confirmed }
+}
+
+/// What [`prepare_background_pixel_click`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackgroundActivation {
+    /// The private focus-without-raise recipe succeeded.
+    pub posted: bool,
+    /// The target reported itself active afterwards.
+    pub confirmed: bool,
 }
 
 /// Longest wait for AppKit to update its active/key-window routing before the
@@ -709,9 +717,10 @@ const BACKGROUND_ACTIVATION_SETTLE: std::time::Duration = std::time::Duration::f
 /// costs about the fixed wait and no more.
 const ACTIVE_READ_TIMEOUT_SECONDS: f32 = 0.05;
 
-/// Whether `pid` says it is the active app. The app answers on its main
-/// thread, so `true` means it has finished handling its activation.
-fn app_reports_active(pid: i32) -> bool {
+/// Whether `pid` says it is the active app; `None` when it does not answer.
+/// The app answers on its main thread, so `true` means it has finished
+/// handling its activation.
+fn app_reports_active(pid: i32) -> Option<bool> {
     use crate::ax::bindings::{
         copy_bool_attr, AXUIElementCreateApplication, AXUIElementSetMessagingTimeout,
     };
@@ -719,12 +728,66 @@ fn app_reports_active(pid: i32) -> bool {
     unsafe {
         let app = AXUIElementCreateApplication(pid);
         if app.is_null() {
-            return false;
+            return None;
         }
         let _ = AXUIElementSetMessagingTimeout(app, ACTIVE_READ_TIMEOUT_SECONDS);
         let active = copy_bool_attr(app, "AXFrontmost");
         core_foundation::base::CFRelease(app as core_foundation::base::CFTypeRef);
-        active == Some(true)
+        active
+    }
+}
+
+/// The gaps between the events of one background gesture. An app takes its
+/// events in the order they were posted, so the gaps protect only a target
+/// whose state could not be read. The choice is made before the first event,
+/// never by sending an event again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackgroundPacing {
+    /// The target reported the state the gesture needs: no gaps.
+    Confirmed,
+    /// It did not: keep the fixed waits.
+    Fixed,
+}
+
+impl BackgroundPacing {
+    /// For gestures that need the target active: AppKit drops the first click
+    /// on an inactive app's window unless the view accepts the first mouse.
+    fn for_active(pid: i32) -> Self {
+        Self::when(app_reports_active(pid) == Some(true))
+    }
+
+    /// For right clicks, middle clicks and wheel events, which inactive
+    /// windows take as well: the target only has to be answering.
+    fn for_responsive(pid: i32) -> Self {
+        Self::when(app_reports_active(pid).is_some())
+    }
+
+    fn when(confirmed: bool) -> Self {
+        if confirmed && !cua_driver_core::pacing::fixed_waits() {
+            Self::Confirmed
+        } else {
+            Self::Fixed
+        }
+    }
+
+    /// `fixed_ms`, or nothing for a confirmed target.
+    fn gap(self, fixed_ms: u64) -> u64 {
+        match self {
+            Self::Confirmed => 0,
+            Self::Fixed => fixed_ms,
+        }
+    }
+
+    /// Sleep for a gap the host can set through `env`: `fixed`, or for a
+    /// confirmed target only what the host asked for.
+    fn pause(self, env: &str, fixed: std::time::Duration) {
+        let gap = match self {
+            Self::Confirmed => cua_driver_core::pacing::confirmed_mouse_gap(env),
+            Self::Fixed => fixed,
+        };
+        if !gap.is_zero() {
+            std::thread::sleep(gap);
+        }
     }
 }
 
@@ -787,7 +850,7 @@ fn window_location_is_window_local() -> bool {
 
 /// Settle after the route's stamped `mouseMoved`, so the target updates its
 /// cursor state before the primer (Swift `MouseInput.swift`, v0.1: "one
-/// frame+ after mouseMoved"). Skipped for a target that reports itself active.
+/// frame+ after mouseMoved"). Fixed pacing only.
 const CHROMIUM_MOVE_SETTLE_MS: u64 = 15;
 /// Gap between the off-screen primer and the target pair, for a target that
 /// does not report itself active. An active one takes its events in the order
@@ -803,19 +866,18 @@ impl ChromiumClickRouteStep {
 }
 
 /// The background click: a move, an off-screen primer and the click itself.
-/// `active` drops the gaps between the events, never an event.
+/// The pacing changes the gaps between the events, never the events.
 fn chromium_click_route_plan(
     screen_x: f64,
     screen_y: f64,
     win_local_x: f64,
     win_local_y: f64,
     count: usize,
-    active: bool,
+    pacing: BackgroundPacing,
 ) -> Vec<ChromiumClickRouteStep> {
     let screen_target = (screen_x, screen_y);
     let local_target = (win_local_x, win_local_y);
     let off_screen = (-1.0, -1.0);
-    let gap = |fixed_ms: u64| if active { 0 } else { fixed_ms };
     let mut steps = vec![
         ChromiumClickRouteStep {
             kind: ChromiumClickEventKind::Move,
@@ -826,7 +888,7 @@ fn chromium_click_route_plan(
             phase: 2,
             button_number: 0,
             subtype: 3,
-            delay_after_ms: gap(CHROMIUM_MOVE_SETTLE_MS),
+            delay_after_ms: pacing.gap(CHROMIUM_MOVE_SETTLE_MS),
         },
         ChromiumClickRouteStep {
             kind: ChromiumClickEventKind::Down,
@@ -837,7 +899,7 @@ fn chromium_click_route_plan(
             phase: 1,
             button_number: 0,
             subtype: 3,
-            delay_after_ms: gap(1),
+            delay_after_ms: pacing.gap(1),
         },
         ChromiumClickRouteStep {
             kind: ChromiumClickEventKind::Up,
@@ -848,7 +910,7 @@ fn chromium_click_route_plan(
             phase: 2,
             button_number: 0,
             subtype: 3,
-            delay_after_ms: gap(CHROMIUM_PRIMER_GAP_MS),
+            delay_after_ms: pacing.gap(CHROMIUM_PRIMER_GAP_MS),
         },
     ];
 
@@ -864,7 +926,7 @@ fn chromium_click_route_plan(
             phase: 3,
             button_number: 0,
             subtype: 3,
-            delay_after_ms: gap(1),
+            delay_after_ms: pacing.gap(1),
         });
         steps.push(ChromiumClickRouteStep {
             kind: ChromiumClickEventKind::Up,
@@ -875,7 +937,11 @@ fn chromium_click_route_plan(
             phase: 3,
             button_number: 0,
             subtype: 3,
-            delay_after_ms: if pair_index < click_pairs { gap(80) } else { 0 },
+            delay_after_ms: if pair_index < click_pairs {
+                pacing.gap(80)
+            } else {
+                0
+            },
         });
     }
     steps
@@ -1002,15 +1068,15 @@ fn click_at_xy_chromium_if(
     modifiers: &[&str],
     still_target: &dyn Fn() -> bool,
 ) -> anyhow::Result<bool> {
-    let active = !cua_driver_core::pacing::fixed_waits() && app_reports_active(pid);
-    if active {
+    let pacing = BackgroundPacing::for_active(pid);
+    if pacing == BackgroundPacing::Confirmed {
         super::order::KEY_OR_WHEEL.keep_distance();
     }
     let route_plan =
-        chromium_click_route_plan(screen_x, screen_y, win_local_x, win_local_y, count, active);
+        chromium_click_route_plan(screen_x, screen_y, win_local_x, win_local_y, count, pacing);
     let posted =
         post_background_click_route_plan_if(pid, wid, route_plan, modifiers, still_target)?;
-    if active && posted {
+    if pacing == BackgroundPacing::Confirmed && posted {
         super::order::FAST_CLICK.note();
     }
     Ok(posted)
@@ -1239,11 +1305,15 @@ struct BackgroundDragStep {
 /// primer click satisfies Chromium's user-activation gate, and then one
 /// down, `steps` interpolated drags and one up make the gesture. Every event
 /// is posted exactly once.
+///
+/// A confirmed target gets no gap around the primer. The time of the path and
+/// the holds that the target's own frames advance through stay.
 fn background_drag_plan(
     from: (f64, f64),
     to: (f64, f64),
     steps: usize,
     duration_ms: u64,
+    pacing: BackgroundPacing,
 ) -> Vec<BackgroundDragStep> {
     use BackgroundDragEventKind::*;
     let steps = steps.max(1);
@@ -1257,9 +1327,11 @@ fn background_drag_plan(
         delay_after_ms,
     };
     let mut plan = Vec::with_capacity(steps + 5);
-    plan.push(step(Move, from, 2, 0, 15));
-    plan.push(step(PrimerDown, off_screen, 1, 1, 1));
-    plan.push(step(PrimerUp, off_screen, 2, 1, 100));
+    let settle_ms = pacing.gap(CHROMIUM_MOVE_SETTLE_MS);
+    let primer_gap_ms = pacing.gap(CHROMIUM_PRIMER_GAP_MS);
+    plan.push(step(Move, from, 2, 0, settle_ms));
+    plan.push(step(PrimerDown, off_screen, 1, 1, pacing.gap(1)));
+    plan.push(step(PrimerUp, off_screen, 2, 1, primer_gap_ms));
     // A short hold before the first drag lets drag sources (NSTableView,
     // Chromium pointer capture) arm their tracking.
     plan.push(step(Down, from, 3, 1, 30));
@@ -1267,7 +1339,8 @@ fn background_drag_plan(
         let t = i as f64 / steps as f64;
         let point = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
         // The last drag lands on the drop point; give the target one
-        // run-loop turn to process it before the release.
+        // run-loop turn to process it before the release. The hold also ends
+        // the motion, so a map or a canvas does not fling on.
         let delay = if i == steps {
             step_delay_ms.max(50)
         } else {
@@ -1275,7 +1348,7 @@ fn background_drag_plan(
         };
         plan.push(step(Dragged, point, 3, 1, delay));
     }
-    plan.push(step(Up, to, 3, 1, 100));
+    plan.push(step(Up, to, 3, 1, pacing.gap(100)));
     plan
 }
 
@@ -1372,7 +1445,11 @@ where
         (0.0, 0.0)
     };
     let mut session: Option<bool> = None;
-    for step in background_drag_plan(from, to, steps, duration_ms) {
+    let pacing = BackgroundPacing::for_active(pid);
+    if pacing == BackgroundPacing::Confirmed {
+        super::order::KEY_OR_WHEEL.keep_distance();
+    }
+    for step in background_drag_plan(from, to, steps, duration_ms, pacing) {
         if session.is_some() && step.kind == Dragged {
             continue;
         }
@@ -1953,6 +2030,17 @@ fn right_click_at_xy_inner(
             .subsec_nanos() as i64
     });
 
+    super::order::FAST_CLICK.settle();
+    // Java's AWT (subtype 0) keeps the fixed waits, as its left click does.
+    let pacing = if subtype == 0 {
+        BackgroundPacing::Fixed
+    } else {
+        BackgroundPacing::for_responsive(pid)
+    };
+    use cua_driver_core::pacing::{
+        click_gap, mouse_primer_settle, CLICK_GAP_ENV, MOUSE_PRIMER_ENV,
+    };
+
     Dispatch::current().admit()?;
     post_mouse_moved_primer(
         pid,
@@ -1964,7 +2052,7 @@ fn right_click_at_xy_inner(
         subtype,
         MousePostMode::SkyLightPreferred,
     );
-    std::thread::sleep(cua_driver_core::pacing::mouse_primer_settle());
+    pacing.pause(MOUSE_PRIMER_ENV, mouse_primer_settle());
 
     let down = CGEvent::new_mouse_event(source.clone(), down_type, point, button)
         .map_err(|_| anyhow::anyhow!("mouse down failed"))?;
@@ -1981,7 +2069,7 @@ fn right_click_at_xy_inner(
         subtype,
         MousePostMode::SkyLightPreferred,
     );
-    std::thread::sleep(cua_driver_core::pacing::click_gap());
+    pacing.pause(CLICK_GAP_ENV, click_gap());
 
     let up = CGEvent::new_mouse_event(source, up_type, point, button)
         .map_err(|_| anyhow::anyhow!("mouse up failed"))?;
@@ -2133,6 +2221,9 @@ fn post_mouse_moved_primer(
     }
 }
 
+/// Gap between two wheel notches (fixed pacing).
+const WHEEL_TICK_GAP_MS: u64 = 30;
+
 /// Synthesize a targeted mouse-wheel scroll at `(screen_x, screen_y)`,
 /// posted to `pid`.
 ///
@@ -2157,8 +2248,9 @@ fn post_mouse_moved_primer(
 /// stays sign-agnostic (if a live target scrolls inverted, flip there).
 ///
 /// `ticks` discrete wheel events are posted (one per notch), mirroring the
-/// keystroke path's `amount` repetitions, each separated by a short gap so the
-/// renderer animates per-notch instead of coalescing into a single jump.
+/// keystroke path's `amount` repetitions. An app that answers takes them in
+/// order and adds up their distance; for one that does not, a short gap
+/// separates them.
 ///
 /// `window_local`/`wid`: when known, stamp the window-local point and the
 /// Chromium window-routing fields (f51/f91/f92) for backgrounded delivery —
@@ -2199,11 +2291,16 @@ pub fn scroll_wheel_at_xy(
         3,
         MousePostMode::Both,
     );
-    std::thread::sleep(cua_driver_core::pacing::mouse_primer_settle());
+    let pacing = BackgroundPacing::for_responsive(pid);
+    pacing.pause(
+        cua_driver_core::pacing::MOUSE_PRIMER_ENV,
+        cua_driver_core::pacing::mouse_primer_settle(),
+    );
+    let tick_gap = std::time::Duration::from_millis(pacing.gap(WHEEL_TICK_GAP_MS));
 
     for tick in 0..ticks.max(1) {
-        if tick != 0 {
-            std::thread::sleep(std::time::Duration::from_millis(30));
+        if tick != 0 && !tick_gap.is_zero() {
+            std::thread::sleep(tick_gap);
         }
         Dispatch::current().admit()?;
         // Fresh source per event, matching the click primitives.
@@ -2555,13 +2652,14 @@ mod tests {
         );
     }
 
-    /// An active target gets the same events in the same order, back to back.
+    /// The pacing changes only the waits: a confirmed target gets the same
+    /// events in the same order, back to back.
     #[test]
-    fn a_click_on_an_active_target_drops_every_wait_and_no_event() {
+    fn a_confirmed_click_drops_every_wait_and_no_event() {
         for count in [1, 2] {
             let plan =
-                |active| chromium_click_route_plan(564.0, 504.0, 394.0, 310.0, count, active);
-            let fixed = plan(false);
+                |pacing| chromium_click_route_plan(564.0, 504.0, 394.0, 310.0, count, pacing);
+            let fixed = plan(BackgroundPacing::Fixed);
             let without_waits: Vec<_> = fixed
                 .iter()
                 .map(|step| ChromiumClickRouteStep {
@@ -2569,7 +2667,7 @@ mod tests {
                     ..*step
                 })
                 .collect();
-            assert_eq!(plan(true), without_waits);
+            assert_eq!(plan(BackgroundPacing::Confirmed), without_waits);
             let waits: u64 = fixed.iter().map(|step| step.delay_after_ms).sum();
             assert!(waits >= 115, "an unconfirmed click keeps its waits");
         }
@@ -2580,7 +2678,14 @@ mod tests {
     #[test]
     fn background_route_rechecks_the_target_once_before_its_first_down() {
         for count in [1, 2] {
-            let plan = chromium_click_route_plan(564.0, 504.0, 394.0, 310.0, count, false);
+            let plan = chromium_click_route_plan(
+                564.0,
+                504.0,
+                394.0,
+                310.0,
+                count,
+                BackgroundPacing::Fixed,
+            );
             let first: Vec<usize> = plan
                 .iter()
                 .enumerate()
@@ -2613,7 +2718,14 @@ mod tests {
         assert_eq!((screen_x, screen_y), (564.0, 504.0));
         assert_eq!((local_x, local_y), capture_local);
 
-        let plan = chromium_click_route_plan(screen_x, screen_y, local_x, local_y, 1, false);
+        let plan = chromium_click_route_plan(
+            screen_x,
+            screen_y,
+            local_x,
+            local_y,
+            1,
+            BackgroundPacing::Fixed,
+        );
         assert_eq!(
             plan,
             vec![
@@ -2966,7 +3078,13 @@ mod tests {
     #[test]
     fn background_drag_plan_is_one_gesture_from_start_to_drop() {
         use BackgroundDragEventKind::*;
-        let plan = background_drag_plan((100.0, 200.0), (300.0, 100.0), 4, 400);
+        let plan = background_drag_plan(
+            (100.0, 200.0),
+            (300.0, 100.0),
+            4,
+            400,
+            BackgroundPacing::Fixed,
+        );
         let kinds: Vec<_> = plan.iter().map(|step| step.kind).collect();
         assert_eq!(
             kinds,
@@ -3002,7 +3120,13 @@ mod tests {
         // A window at (170, 194): on macOS 27 a screen-point stamp at
         // (270, 294) would land at (270, 294) inside the window, not (100, 100).
         let origin = (170.0, 194.0);
-        let plan = background_drag_plan((270.0, 294.0), (370.0, 394.0), 2, 0);
+        let plan = background_drag_plan(
+            (270.0, 294.0),
+            (370.0, 394.0),
+            2,
+            0,
+            BackgroundPacing::Fixed,
+        );
         let stamps: Vec<_> = plan
             .iter()
             .map(|step| (step.kind, step.window_location(origin)))
@@ -3030,8 +3154,36 @@ mod tests {
     }
 
     #[test]
+    fn a_confirmed_drag_keeps_its_events_its_path_time_and_its_holds() {
+        let plan = |pacing| background_drag_plan((0.0, 0.0), (40.0, 0.0), 4, 80, pacing);
+        let fixed = plan(BackgroundPacing::Fixed);
+        let confirmed = plan(BackgroundPacing::Confirmed);
+        let events = |plan: &[BackgroundDragStep]| -> Vec<_> {
+            plan.iter().map(|step| (step.kind, step.point)).collect()
+        };
+        assert_eq!(events(&confirmed), events(&fixed));
+        let waits = |plan: &[BackgroundDragStep]| -> Vec<_> {
+            plan.iter().map(|step| step.delay_after_ms).collect()
+        };
+        assert_eq!(waits(&fixed), [15, 1, 100, 30, 20, 20, 20, 50, 100]);
+        assert_eq!(waits(&confirmed), [0, 0, 0, 30, 20, 20, 20, 50, 0]);
+    }
+
+    #[test]
+    fn pacing_is_fixed_unless_the_target_was_confirmed() {
+        assert_eq!(BackgroundPacing::when(false), BackgroundPacing::Fixed);
+        assert_eq!(BackgroundPacing::when(true), BackgroundPacing::Confirmed);
+        // No process has this pid, so nothing can answer for it.
+        assert_eq!(BackgroundPacing::for_active(-1), BackgroundPacing::Fixed);
+        assert_eq!(
+            BackgroundPacing::for_responsive(-1),
+            BackgroundPacing::Fixed
+        );
+    }
+
+    #[test]
     fn background_drag_plan_keeps_one_drag_for_zero_steps() {
-        let plan = background_drag_plan((0.0, 0.0), (10.0, 0.0), 0, 0);
+        let plan = background_drag_plan((0.0, 0.0), (10.0, 0.0), 0, 0, BackgroundPacing::Fixed);
         let drags: Vec<_> = plan
             .iter()
             .filter(|step| step.kind == BackgroundDragEventKind::Dragged)

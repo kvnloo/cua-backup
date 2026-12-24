@@ -947,10 +947,12 @@ pub(crate) fn locked_pixel_refusal(
 pub(crate) const UNDER_LOCK_NOTE: &str = " Sent while the screen is locked: the keys went to the app's key window as it was before the lock, and nothing could confirm them; check a window screenshot.";
 
 pub(crate) async fn acquire_background_mutation(pid: i32) -> BackgroundMutationLease {
-    BackgroundMutationLease {
-        pid,
-        _guard: crate::background_mutation::acquire(pid).await,
+    let guard = crate::background_mutation::acquire(pid).await;
+    let left = crate::input::order::FAST_CLICK.left(crate::input::order::SETTLE);
+    if !left.is_zero() {
+        tokio::time::sleep(left).await;
     }
+    BackgroundMutationLease { pid, _guard: guard }
 }
 
 /// Outcome of focusing a target before dispatching a keyboard tool.
