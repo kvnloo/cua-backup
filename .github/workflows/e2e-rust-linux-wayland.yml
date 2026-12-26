@@ -121,7 +121,7 @@ jobs:
         uses: ./.github/actions/apt-install
         with:
           packages: >-
-            kwin-wayland kwin-dev kwin-style-breeze cmake make g++ extra-cmake-modules qt6-base-dev qt6-declarative-dev libkf6config-dev libkf6config-bin libkf6service-bin libkf6windowsystem-dev libkf6globalaccel-dev libkf6coreaddons-dev libepoxy-dev libegl-dev xdg-desktop-portal xdg-desktop-portal-kde pipewire wireplumber fuse3 libgl1-mesa-dri dbus dbus-x11 at-spi2-core libglib2.0-bin python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0 libgtk-3-dev clang pkg-config libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev libei-dev libwayland-dev libxkbcommon-dev libx11-dev libxi-dev libxtst-dev libxext-dev libdrm-dev libgbm-dev libwebkit2gtk-4.1-dev libssl-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev ffmpeg jq
+            wayland-utils python3-dbus qml6-module-org-kde-kitemmodels qml6-module-org-kde-pipewire plasma-workspace plasma-integration kwin-wayland kwin-dev kwin-style-breeze cmake make g++ extra-cmake-modules qt6-base-dev qt6-declarative-dev libkf6config-dev libkf6config-bin libkf6service-bin libkf6windowsystem-dev libkf6globalaccel-dev libkf6coreaddons-dev libepoxy-dev libegl-dev xdg-desktop-portal xdg-desktop-portal-kde pipewire wireplumber fuse3 libgl1-mesa-dri dbus dbus-x11 at-spi2-core libglib2.0-bin python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0 libgtk-3-dev clang pkg-config libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev libei-dev libwayland-dev libxkbcommon-dev libx11-dev libxi-dev libxtst-dev libxext-dev libdrm-dev libgbm-dev libwebkit2gtk-4.1-dev libssl-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev ffmpeg jq
       # KWin serves captures only while it composites with OpenGL, which its
       # virtual backend does only on a render node. Hosted runners have no GPU;
       # vgem gives Mesa one to render to in software.
@@ -151,7 +151,7 @@ jobs:
             nix develop .#cua-driver-niri-e2e \
               -c scripts/ci/linux/run-rust-e2e-wayland.sh
           else
-            scripts/ci/linux/run-rust-e2e-wayland.sh
+            CUA_E2E_WAYLAND_RUNNER="$PWD/probe/probe.sh" scripts/ci/linux/run-rust-e2e-wayland.sh
           fi
       - name: Upload Wayland results
         if: always()
