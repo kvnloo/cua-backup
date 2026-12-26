@@ -807,9 +807,12 @@ impl PidClick {
         }
     }
 
-    /// Select the routed click posture for `pid`, enabling Chromium's
-    /// off-screen primer only for Chromium, Electron, CEF, WebView2, and GPUI
-    /// processes (using the cached per-process toolkit table).
+    /// Select the routed click posture for `pid` using the cached per-process
+    /// toolkit table. All non-[`Self::JavaAwt`] background left clicks on a
+    /// target window use `ClickRecipe::CHROMIUM` (both [`Self::Background`] and
+    /// [`Self::BackgroundChromium`] share that recipe in [`click_pid`], so they
+    /// include the off-screen activation primer); [`Self::BackgroundChromium`]
+    /// preserves the explicit toolkit-table match.
     pub fn routed_for_pid(pid: i32, foreground: bool) -> Self {
         if foreground {
             Self::Foreground

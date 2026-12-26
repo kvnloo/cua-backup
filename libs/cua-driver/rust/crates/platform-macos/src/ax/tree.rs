@@ -579,29 +579,25 @@ pub(crate) fn walk_tree_reaching(
             // web-content AX tree OFF and only build it once an assistive client
             // asks for it (#1616). `ensure_chromium_ax_enabled_within` checks
             // `is_chromium_family` before sending `AXManualAccessibility`, so
-            // native and WebKit apps pay zero AX IPCs. Give first-time opt-in
-            // its own bounded materialization + settle budget separate from the
-            // caller's walk `time_limit` so a 1 s walk budget neither starves
-            // opt-in nor leaves 0 ms for walking native chrome. Only
+            // native and WebKit apps pay zero AX IPCs. Give first-time or
+            // backoff-retry opt-in (`Attempt::Run`) its own bounded 4.5 s
+            // materialization + settle budget separate from the caller's walk
+            // `time_limit` so a 1 s walk budget neither starves opt-in nor
+            // leaves 0 ms for walking native chrome, while follow-up
+            // `Attempt::Check` probes stay bounded by `setup_deadline`. Only
             // `AppUnresponsive` short-circuits the walk; a plain materialization
-            // timeout proceeds into `copy_top_level` with the walk's own budget.
-            let use_separate_enablement_budget =
-                time_limit.is_some() && !chromium_enablement_budget_used;
-            let enablement_deadline = chromium_enablement_deadline(
-                attempt_started,
-                time_limit,
-                chromium_enablement_budget_used,
-                setup_deadline,
-            );
-            chromium_enablement_budget_used = true;
-            let enablement_stop = super::enablement::ensure_chromium_ax_enabled_within(
+            // timeout proceeds into `copy_top_level`.
+            let allow_separate_budget = time_limit.is_some() && !chromium_enablement_budget_used;
+            let enablement = super::enablement::ensure_chromium_ax_enabled_with_budget(
                 pid,
                 *app,
-                enablement_deadline,
+                setup_deadline,
+                allow_separate_budget,
             );
+            chromium_enablement_budget_used |= enablement.used_separate_budget;
             match resolve_chromium_enablement(
-                enablement_stop,
-                use_separate_enablement_budget,
+                enablement.stop,
+                enablement.used_separate_budget,
                 Instant::now(),
                 time_limit,
                 setup_deadline,
@@ -901,20 +897,6 @@ fn resolve_cached_window_id<K: Eq + std::hash::Hash>(
 enum ChromiumEnablementDecision {
     Proceed { setup_deadline: Option<Instant> },
     ShortCircuit(AxIpcStop),
-}
-
-fn chromium_enablement_deadline(
-    now: Instant,
-    time_limit: Option<std::time::Duration>,
-    budget_used: bool,
-    setup_deadline: Option<Instant>,
-) -> Option<Instant> {
-    time_limit?;
-    if budget_used {
-        setup_deadline
-    } else {
-        Some(now + super::enablement::enablement_budget())
-    }
 }
 
 fn resolve_chromium_enablement(
@@ -2769,24 +2751,9 @@ mod tests {
         let budget = super::super::enablement::enablement_budget();
         assert_eq!(budget, Duration::from_millis(4_500));
 
-        // First call gets the full materialization + settle budget regardless
-        // of the shorter 1 s walk budget.
-        assert_eq!(
-            chromium_enablement_deadline(t0, Some(walk_limit), false, initial_setup),
-            Some(t0 + budget)
-        );
-        // Subsequent retry iterations reuse the existing setup deadline rather
-        // than stacking another enablement budget.
-        assert_eq!(
-            chromium_enablement_deadline(t0, Some(walk_limit), true, initial_setup),
-            initial_setup
-        );
-        // Unbounded walks stay unbounded.
-        assert_eq!(chromium_enablement_deadline(t0, None, false, None), None);
-
-        // Even after enablement takes 2.5 s (past the initial 1 s setup_deadline),
-        // both success and a plain materialization timeout proceed into the
-        // native walk with a fresh `walk_limit` budget.
+        // When `Attempt::Run` took the separate enablement budget (even past
+        // the initial 1 s `setup_deadline`), both success and a plain timeout
+        // proceed into the native walk with a fresh `walk_limit` budget.
         let after_ok = t0 + Duration::from_millis(2_500);
         assert_eq!(
             resolve_chromium_enablement(None, true, after_ok, Some(walk_limit), initial_setup),
@@ -2805,6 +2772,28 @@ mod tests {
             ),
             ChromiumEnablementDecision::Proceed {
                 setup_deadline: Some(after_timeout + walk_limit),
+            }
+        );
+
+        // When the separate budget was NOT used (`Attempt::Check`, `Skip`, or
+        // a retry iteration), preserve `initial_setup` without refreshing it.
+        let after_check = t0 + Duration::from_millis(400);
+        assert_eq!(
+            resolve_chromium_enablement(None, false, after_check, Some(walk_limit), initial_setup),
+            ChromiumEnablementDecision::Proceed {
+                setup_deadline: initial_setup,
+            }
+        );
+        assert_eq!(
+            resolve_chromium_enablement(
+                Some(AxIpcStop::Timeout),
+                false,
+                after_check,
+                Some(walk_limit),
+                initial_setup,
+            ),
+            ChromiumEnablementDecision::Proceed {
+                setup_deadline: initial_setup,
             }
         );
 

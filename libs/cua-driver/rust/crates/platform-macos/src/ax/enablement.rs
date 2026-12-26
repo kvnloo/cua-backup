@@ -37,9 +37,10 @@ const CHROMIUM_SETTLE_MAX_SECONDS: f64 = 0.5;
 const CHROMIUM_SETTLE_POLL_SECONDS: f64 = 0.05;
 const MATERIALIZE_TIMEOUT_SECONDS: f64 = 4.0;
 
-/// Bounded budget for first-time Chromium `AXManualAccessibility`
-/// materialization plus post-materialization settle, kept separate from a
-/// caller's shorter tree-walk `time_limit`.
+/// Bounded budget for first-time or backoff-retry Chromium
+/// `AXManualAccessibility` materialization plus post-materialization settle
+/// (`Attempt::Run`), kept separate from a caller's shorter tree-walk
+/// `time_limit`.
 pub(crate) fn enablement_budget() -> Duration {
     Duration::from_secs_f64(MATERIALIZE_TIMEOUT_SECONDS + CHROMIUM_SETTLE_MAX_SECONDS)
 }
@@ -474,6 +475,37 @@ pub unsafe fn ensure_chromium_ax_enabled(pid: i32, app_element: AXUIElementRef) 
     let _ = ensure_chromium_ax_enabled_within(pid, app_element, None);
 }
 
+/// Result of [`ensure_chromium_ax_enabled_with_budget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EnablementOutcome {
+    pub(crate) stop: Option<AxIpcStop>,
+    /// `true` only when this call actually ran a Chromium-family [`Attempt::Run`]
+    /// using the dedicated [`enablement_budget`] instead of `setup_deadline`.
+    pub(crate) used_separate_budget: bool,
+}
+
+/// Choose the AX deadline for `attempt` given the caller's `setup_deadline`
+/// and whether a separate [`enablement_budget`] is permitted.
+///
+/// Only [`Attempt::Run`] on a bounded call (`setup_deadline.is_some()`) with
+/// `allow_separate_budget` receives `now + enablement_budget()`.
+/// [`Attempt::Check`] follow-up probes always reuse `setup_deadline` so a tight
+/// caller `timeout_ms` on a sluggish Chromium process in [`Wait::TimedOut`]
+/// does not burn 4.5 s on every read.
+fn attempt_deadline(
+    attempt: Attempt,
+    now: Instant,
+    setup_deadline: Option<Instant>,
+    allow_separate_budget: bool,
+) -> (Option<Instant>, bool) {
+    match attempt {
+        Attempt::Run { .. } if allow_separate_budget && setup_deadline.is_some() => {
+            (Some(now + enablement_budget()), true)
+        }
+        Attempt::Run { .. } | Attempt::Check { .. } | Attempt::Skip => (setup_deadline, false),
+    }
+}
+
 /// [`ensure_chromium_ax_enabled`] bounded by `deadline`. Checks
 /// [`is_chromium_family`] before sending any `AXManualAccessibility` IPC and
 /// returns any [`AxIpcStop`] immediately so callers do not cascade into
@@ -487,14 +519,40 @@ pub(crate) unsafe fn ensure_chromium_ax_enabled_within(
     app_element: AXUIElementRef,
     deadline: Option<Instant>,
 ) -> Option<AxIpcStop> {
+    ensure_chromium_ax_enabled_with_budget(pid, app_element, deadline, false).stop
+}
+
+/// [`ensure_chromium_ax_enabled_within`] that, when `allow_separate_budget` is
+/// `true` and `setup_deadline` is `Some`, grants the dedicated 4.5 s
+/// [`enablement_budget`] strictly to [`Attempt::Run`] (first-time or
+/// backoff-retry opt-in). [`Attempt::Check`] follow-up probes reuse
+/// `setup_deadline`.
+///
+/// # Safety
+///
+/// `app_element` must be a valid application `AXUIElementRef` for `pid`.
+pub(crate) unsafe fn ensure_chromium_ax_enabled_with_budget(
+    pid: i32,
+    app_element: AXUIElementRef,
+    setup_deadline: Option<Instant>,
+    allow_separate_budget: bool,
+) -> EnablementOutcome {
     let stamp = process_start_stamp(pid);
     let cached = ENABLEMENT_STATE
         .lock()
         .ok()
         .and_then(|state| state.get(&pid).copied());
     let attempted_at = Instant::now();
-    let prior_timeouts = match next_attempt(cached.as_ref(), stamp, attempted_at) {
-        Attempt::Skip => return None,
+    let attempt = next_attempt(cached.as_ref(), stamp, attempted_at);
+    let (deadline, used_separate_budget) =
+        attempt_deadline(attempt, attempted_at, setup_deadline, allow_separate_budget);
+    let prior_timeouts = match attempt {
+        Attempt::Skip => {
+            return EnablementOutcome {
+                stop: None,
+                used_separate_budget: false,
+            };
+        }
         Attempt::Run { prior_timeouts } => prior_timeouts,
         Attempt::Check { reassert } => {
             let (
@@ -509,17 +567,26 @@ pub(crate) unsafe fn ensure_chromium_ax_enabled_within(
                 }),
             ) = (stamp, cached)
             else {
-                return None;
+                return EnablementOutcome {
+                    stop: None,
+                    used_separate_budget: false,
+                };
             };
             let (content, probe_stop) = probe_web_content_within(app_element, deadline);
             if probe_stop.is_some() {
-                return probe_stop;
+                return EnablementOutcome {
+                    stop: probe_stop,
+                    used_separate_budget: false,
+                };
             }
             let reasserted_at = if reassert && content == WebContent::Absent {
                 let (_, stop) =
                     enable_chromium_accessibility_within(app_element, deadline, || true);
                 if stop.is_some() {
-                    return stop;
+                    return EnablementOutcome {
+                        stop,
+                        used_separate_budget: false,
+                    };
                 }
                 Some(attempted_at)
             } else {
@@ -529,7 +596,10 @@ pub(crate) unsafe fn ensure_chromium_ax_enabled_within(
             if let Ok(mut state) = ENABLEMENT_STATE.lock() {
                 state.insert(pid, ProcessEnablement { stamp, wait });
             }
-            return None;
+            return EnablementOutcome {
+                stop: None,
+                used_separate_budget: false,
+            };
         }
     };
     let (opt_in, initial_stop) = resolve_chromium_opt_in(
@@ -537,8 +607,12 @@ pub(crate) unsafe fn ensure_chromium_ax_enabled_within(
         || enable_chromium_accessibility_within(app_element, deadline, || true),
     );
     if initial_stop.is_some() {
-        return initial_stop;
+        return EnablementOutcome {
+            stop: initial_stop,
+            used_separate_budget,
+        };
     }
+    let used_separate_budget = used_separate_budget && opt_in != AccessibilityOptIn::NotNeeded;
     let ipc_stop = std::cell::Cell::new(None);
     let outcome = wait_outcome(opt_in, prior_timeouts, attempted_at, |reassert| {
         let materialized = std::cell::Cell::new(false);
@@ -578,14 +652,20 @@ pub(crate) unsafe fn ensure_chromium_ax_enabled_within(
     });
     let ipc_stop = ipc_stop.get();
     if ipc_stop == Some(AxIpcStop::AppUnresponsive) {
-        return ipc_stop;
+        return EnablementOutcome {
+            stop: ipc_stop,
+            used_separate_budget,
+        };
     }
     if let (Some(stamp), Some(wait)) = (stamp, outcome) {
         if let Ok(mut state) = ENABLEMENT_STATE.lock() {
             state.insert(pid, ProcessEnablement { stamp, wait });
         }
     }
-    ipc_stop
+    EnablementOutcome {
+        stop: ipc_stop,
+        used_separate_budget,
+    }
 }
 
 /// Whether the cached entry is an accepted opt-in of the process lifetime observed now.
@@ -1327,5 +1407,80 @@ mod tests {
             |_| panic!("expired deadline must not sleep"),
         );
         assert!(!materialized);
+    }
+
+    #[test]
+    fn enablement_budget_applies_only_to_run_attempts_not_checks() {
+        let stamp = (1_700_000_000, 42);
+        let t0 = Instant::now();
+        let budget = enablement_budget();
+        assert_eq!(budget, Duration::from_millis(4_500));
+
+        let tight_setup = |now: Instant| Some(now + Duration::from_millis(500));
+
+        // First-time opt-in schedules `Attempt::Run` and gets `enablement_budget()`.
+        let fresh = next_attempt(None, Some(stamp), t0);
+        assert_eq!(fresh, Attempt::Run { prior_timeouts: 0 });
+        assert_eq!(
+            attempt_deadline(fresh, t0, tight_setup(t0), true),
+            (Some(t0 + budget), true)
+        );
+        // Without permission to take a separate budget (e.g. retry iteration),
+        // even `Attempt::Run` reuses `setup_deadline`.
+        assert_eq!(
+            attempt_deadline(fresh, t0, tight_setup(t0), false),
+            (tight_setup(t0), false)
+        );
+        // Unbounded walks stay unbounded.
+        assert_eq!(attempt_deadline(fresh, t0, None, true), (None, false));
+
+        // Follow-up read during retry backoff schedules `Attempt::Check { reassert: false }`
+        // and must stay bounded by `setup_deadline`.
+        let timed_out_once = ProcessEnablement {
+            stamp,
+            wait: Wait::TimedOut {
+                attempts: 1,
+                attempted_at: t0,
+            },
+        };
+        let t1 = t0 + Duration::from_secs(1);
+        let check_no_reassert = next_attempt(Some(&timed_out_once), Some(stamp), t1);
+        assert_eq!(check_no_reassert, Attempt::Check { reassert: false });
+        assert_eq!(
+            attempt_deadline(check_no_reassert, t1, tight_setup(t1), true),
+            (tight_setup(t1), false)
+        );
+
+        // Once backoff elapses below `MATERIALIZE_MAX_ATTEMPTS`, `Attempt::Run`
+        // runs again with `enablement_budget()`.
+        let t2 = t0 + Duration::from_secs_f64(MATERIALIZE_RETRY_BACKOFF_SECONDS + 1.0);
+        let retry_run = next_attempt(Some(&timed_out_once), Some(stamp), t2);
+        assert_eq!(retry_run, Attempt::Run { prior_timeouts: 1 });
+        assert_eq!(
+            attempt_deadline(retry_run, t2, tight_setup(t2), true),
+            (Some(t2 + budget), true)
+        );
+
+        // Once blocking attempts are exhausted, `Attempt::Check { reassert: true }`
+        // must also reuse `setup_deadline`.
+        let timed_out_max = ProcessEnablement {
+            stamp,
+            wait: Wait::TimedOut {
+                attempts: MATERIALIZE_MAX_ATTEMPTS,
+                attempted_at: t0,
+            },
+        };
+        let check_reassert = next_attempt(Some(&timed_out_max), Some(stamp), t2);
+        assert_eq!(check_reassert, Attempt::Check { reassert: true });
+        assert_eq!(
+            attempt_deadline(check_reassert, t2, tight_setup(t2), true),
+            (tight_setup(t2), false)
+        );
+
+        // Completed/not-needed processes skip and keep `setup_deadline`.
+        assert_eq!(
+            attempt_deadline(Attempt::Skip, t0, tight_setup(t0), true),
+            (tight_setup(t0), false)
+        );
     }
 }

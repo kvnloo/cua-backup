@@ -3248,7 +3248,6 @@ fn capture_on_space(
     deadline: Instant,
 ) -> WindowCaptureOutcome {
     let started = Instant::now();
-    let skylight_bounds = preflight.as_ref().map(|window| window.bounds.clone());
     let (tx, rx) = std::sync::mpsc::channel::<RaceEvent>();
     let sck_tx = tx.clone();
     let sky_tx = tx;
@@ -3274,7 +3273,13 @@ fn capture_on_space(
             spawn_sck_window_worker(wid, preflight, max_dim, full_deadline, sck_tx)
         },
         screenshot_window_bytes_shell_within,
-        move |wid, _deadline| spawn_skylight_window_worker(wid, skylight_bounds, sky_tx),
+        // On-Space SkyLight is the terminal backend (no SCK or `screencapture`
+        // follows). Pass `None` so terminal validation runs against live bounds
+        // in `verified_capture` / `px_frame::resolve_frame_for_info_with`,
+        // preserving one-shot retake, `px_frame_mismatch`, and cache
+        // invalidation without rejecting resized windows against
+        // `CachedPreflight::Stale` bounds.
+        move |wid, _deadline| spawn_skylight_window_worker(wid, None, sky_tx),
     );
     if outcome.backend == Some(CaptureBackend::Screencapturekit) && outcome.result.is_ok() {
         CAPTURE_WARMUP.mark_ready(elapsed_ms(started));
@@ -3584,7 +3589,7 @@ where
                             let (shell_attempt, shell_error) = skipped_screencapture_attempt(
                                 shell_disabled,
                                 CaptureAttemptOutcome::SkippedBudget,
-                                "skipped screencapture after ScreenCaptureKit timeout or congestion",
+                                "skipped screencapture after ScreenCaptureKit timeout or stall",
                             );
                             return failed_window_capture_outcome(
                                 window_id,
@@ -3708,9 +3713,9 @@ pub(crate) fn screenshot_window_image_within(
         };
     }
     let shell_disabled = screencapture_disabled();
+    let skylight_bounds = skylight_validation_bounds(off_space, preflight.as_ref());
     let mut outcome = if off_space {
         let mut preflight = preflight;
-        let skylight_bounds = preflight.as_ref().map(|window| window.bounds.clone());
         capture_window_with_budget_for_shell(
             window_id,
             true,
@@ -3929,19 +3934,36 @@ fn screenshot_window_bytes_skylight_within(
     .map_err(map_skylight_worker_error)
 }
 
-/// Reject a SkyLight backing-store frame whose dimensions are clipped or
-/// incoherent against known preflight bounds (for example, an overhanging
-/// window clipped to the display edge), so it never surfaces as a valid frame
-/// or poisons downstream coordinate-frame validation.
+/// Return preflight bounds for SkyLight dimension validation only on the
+/// off-Space path, where ScreenCaptureKit and `screencapture` follow. On-Space
+/// SkyLight is terminal, so returning `None` defers validation to live bounds
+/// in `verified_capture` / `px_frame::resolve_frame_for_info_with` (preserving
+/// one-shot retake, `px_frame_mismatch`, and cache invalidation without
+/// rejecting resized windows against `CachedPreflight::Stale` bounds).
+fn skylight_validation_bounds(
+    off_space: bool,
+    preflight: Option<&crate::windows::WindowDescription>,
+) -> Option<crate::windows::WindowBounds> {
+    if off_space {
+        preflight.map(|window| window.bounds.clone())
+    } else {
+        None
+    }
+}
+
+/// Reject an off-Space SkyLight backing-store frame whose dimensions are
+/// clipped or incoherent against known preflight bounds (for example, an
+/// overhanging window clipped to the display edge), so fallback backends run
+/// instead of surfacing a clipped frame.
 fn validate_skylight_frame_bounds(
     window_id: u32,
     expected_bounds: Option<&crate::windows::WindowBounds>,
-    image: &CapturedImage,
+    width: u32,
+    height: u32,
 ) -> anyhow::Result<()> {
     let Some(bounds) = expected_bounds.filter(|b| b.width > 0.0 && b.height > 0.0) else {
         return Ok(());
     };
-    let (width, height) = image.dimensions()?;
     crate::tools::px_frame::validate_capture_frame(window_id, bounds, width, height)
         .map(|_| ())
         .map_err(|err| {
@@ -3951,8 +3973,22 @@ fn validate_skylight_frame_bounds(
         })
 }
 
+/// Validate `CGImage` dimensions against `expected_bounds` before running full
+/// RGBA readback so clipped frames skip allocation, copy, and unpremultiply.
+fn decode_skylight_image_for_bounds(
+    window_id: u32,
+    expected_bounds: Option<&crate::windows::WindowBounds>,
+    image: &core_graphics::image::CGImage,
+    to_rgba: impl FnOnce(&core_graphics::image::CGImage, &str) -> anyhow::Result<RgbaFrame>,
+) -> anyhow::Result<CapturedImage> {
+    let width = checked_image_dim(image.width(), "CGImage width")?;
+    let height = checked_image_dim(image.height(), "CGImage height")?;
+    validate_skylight_frame_bounds(window_id, expected_bounds, width, height)?;
+    to_rgba(image, &format!("window {window_id}")).map(CapturedImage::Rgba)
+}
+
 /// Capture through `SLSHWCaptureWindowList` (see module docs), validating
-/// pixel dimensions against `expected_bounds` when known.
+/// pixel dimensions against `expected_bounds` before RGBA readback when known.
 fn screenshot_window_bytes_skylight_for_bounds(
     window_id: u32,
     expected_bounds: Option<&crate::windows::WindowBounds>,
@@ -3960,10 +3996,7 @@ fn screenshot_window_bytes_skylight_for_bounds(
     let image = crate::input::skylight::hw_capture_window(window_id).ok_or_else(|| {
         anyhow::anyhow!("SLSHWCaptureWindowList returned no image for window {window_id}")
     })?;
-    let captured =
-        core_cgimage_to_rgba(&image, &format!("window {window_id}")).map(CapturedImage::Rgba)?;
-    validate_skylight_frame_bounds(window_id, expected_bounds, &captured)?;
-    Ok(captured)
+    decode_skylight_image_for_bounds(window_id, expected_bounds, &image, core_cgimage_to_rgba)
 }
 
 /// Read a CoreGraphics image of any pixel layout as straight-alpha RGBA8.
@@ -7830,31 +7863,169 @@ mod tests {
         wait_until_gate_open(&sck_gate);
     }
 
+    fn test_cgimage_of_size(width: usize, height: usize) -> core_graphics::image::CGImage {
+        use core_graphics::base::{kCGBitmapByteOrder32Big, kCGImageAlphaPremultipliedLast};
+        use core_graphics::color_space::CGColorSpace;
+        use core_graphics::context::CGContext;
+
+        let ctx = CGContext::create_bitmap_context(
+            None,
+            width,
+            height,
+            8,
+            width * 4,
+            &CGColorSpace::create_device_rgb(),
+            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big,
+        );
+        ctx.create_image().expect("image from bitmap")
+    }
+
     #[test]
-    fn skylight_frame_validation_rejects_display_clipped_overhanging_window() {
-        let rgba = |width: u32, height: u32| {
-            CapturedImage::Rgba(RgbaFrame {
-                width,
-                height,
-                rgba: vec![255; (width as usize) * (height as usize) * 4],
-            })
-        };
+    fn skylight_frame_validation_rejects_display_clipped_before_rgba_readback() {
         let bounds = crate::windows::WindowBounds {
             x: 0.0,
             y: 25.0,
             width: 700.0,
             height: 892.0,
         };
-        let clipped_1x = validate_skylight_frame_bounds(77, Some(&bounds), &rgba(700, 737))
+        let clipped_1x = validate_skylight_frame_bounds(77, Some(&bounds), 700, 737)
             .expect_err("display-clipped 1x SkyLight frame must be rejected");
         assert!(
             clipped_1x.to_string().contains("display-clipped"),
             "{clipped_1x}"
         );
-        assert!(validate_skylight_frame_bounds(77, Some(&bounds), &rgba(1400, 1474)).is_err());
-        assert!(validate_skylight_frame_bounds(77, Some(&bounds), &rgba(700, 892)).is_ok());
-        assert!(validate_skylight_frame_bounds(77, Some(&bounds), &rgba(1400, 1784)).is_ok());
-        assert!(validate_skylight_frame_bounds(77, None, &rgba(700, 737)).is_ok());
+        assert!(validate_skylight_frame_bounds(77, Some(&bounds), 1400, 1474).is_err());
+        assert!(validate_skylight_frame_bounds(77, Some(&bounds), 700, 892).is_ok());
+        assert!(validate_skylight_frame_bounds(77, Some(&bounds), 1400, 1784).is_ok());
+        assert!(validate_skylight_frame_bounds(77, None, 700, 737).is_ok());
+        assert!(validate_skylight_frame_bounds(77, None, 900, 600).is_ok());
+
+        // Clipped CGImage must fail before RGBA readback is called.
+        let clipped_img = test_cgimage_of_size(700, 737);
+        let readbacks = Cell::new(0u32);
+        let err = decode_skylight_image_for_bounds(77, Some(&bounds), &clipped_img, |_, _| {
+            readbacks.set(readbacks.get() + 1);
+            panic!("RGBA readback must not run for a clipped SkyLight frame");
+        })
+        .expect_err("clipped CGImage must be rejected");
+        assert!(err.to_string().contains("display-clipped"), "{err}");
+        assert_eq!(readbacks.get(), 0);
+
+        // Matching CGImage proceeds to RGBA readback.
+        let matching_img = test_cgimage_of_size(700, 892);
+        let ok = decode_skylight_image_for_bounds(77, Some(&bounds), &matching_img, |img, _| {
+            readbacks.set(readbacks.get() + 1);
+            Ok(RgbaFrame {
+                width: img.width() as u32,
+                height: img.height() as u32,
+                rgba: vec![255; 4],
+            })
+        })
+        .expect("matching CGImage must decode");
+        assert_eq!(readbacks.get(), 1);
+        assert_eq!(ok.dimensions().unwrap(), (700, 892));
+    }
+
+    #[test]
+    fn skylight_bounds_validation_is_off_space_only_and_falls_back_on_clipped() {
+        let stale_desc = described(0.0, 25.0, 700.0, 892.0);
+        assert_eq!(skylight_validation_bounds(false, Some(&stale_desc)), None);
+        assert_eq!(
+            skylight_validation_bounds(true, Some(&stale_desc)),
+            Some(stale_desc.bounds.clone())
+        );
+        assert_eq!(skylight_validation_bounds(true, None), None);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // Off-Space passes preflight bounds: a clipped SkyLight frame is
+        // rejected before RGBA readback so ScreenCaptureKit runs and succeeds.
+        let clipped_img = test_cgimage_of_size(700, 737);
+        let off_space_bounds = skylight_validation_bounds(true, Some(&stale_desc));
+        let sck_calls = Cell::new(0u32);
+        let off_outcome = capture_window_with_budget(
+            77,
+            true,
+            deadline,
+            |wid, _| {
+                sck_calls.set(sck_calls.get() + 1);
+                Ok(png(format!("sck-{wid}").into_bytes()))
+            },
+            |_, _| Err(backend_err("shell must not run when SCK succeeds")),
+            |wid, _| {
+                decode_skylight_image_for_bounds(
+                    wid,
+                    off_space_bounds.as_ref(),
+                    &clipped_img,
+                    |_, _| panic!("clipped off-Space frame must skip RGBA readback"),
+                )
+                .map_err(|err| map_skylight_worker_error(NativeWorkerError::Failed(err)))
+            },
+        );
+        assert_eq!(off_outcome.backend, Some(CaptureBackend::Screencapturekit));
+        assert_eq!(off_outcome.result.unwrap(), png(b"sck-77".to_vec()));
+        assert_eq!(sck_calls.get(), 1);
+        assert_eq!(off_outcome.attempts[0].backend, CaptureBackend::Skylight);
+        assert_eq!(
+            off_outcome.attempts[0].outcome,
+            CaptureAttemptOutcome::Error
+        );
+        assert!(off_outcome.attempts[0]
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("display-clipped")));
+        assert_eq!(
+            off_outcome.attempts[1].backend,
+            CaptureBackend::Screencapturekit
+        );
+        assert_eq!(off_outcome.attempts[1].outcome, CaptureAttemptOutcome::Ok);
+
+        // On-Space passes `None`: terminal SkyLight does not reject a resized
+        // frame against stale preflight bounds.
+        let resized_img = test_cgimage_of_size(900, 600);
+        let on_space_bounds = skylight_validation_bounds(false, Some(&stale_desc));
+        assert!(on_space_bounds.is_none());
+        let readbacks = Cell::new(0u32);
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let sky_gate = open_gate();
+        let sky_release = Cell::new(None);
+        let on_outcome = capture_on_space_with(
+            77,
+            false,
+            t0 + Duration::from_secs(5),
+            || clock.get(),
+            |_| {
+                let decoded = decode_skylight_image_for_bounds(
+                    77,
+                    on_space_bounds.as_ref(),
+                    &resized_img,
+                    |img, _| {
+                        readbacks.set(readbacks.get() + 1);
+                        Ok(RgbaFrame {
+                            width: img.width() as u32,
+                            height: img.height() as u32,
+                            rgba: vec![255; 4],
+                        })
+                    },
+                )
+                .map(CapturedWindow::unverified)
+                .map_err(|err| map_skylight_worker_error(NativeWorkerError::Failed(err)));
+                RaceWait::Event(RaceEvent::Skylight(decoded))
+            },
+            |_, _| Err(backend_err("sck unavailable")),
+            |_, _| Err(backend_err("shell unavailable")),
+            |_, _| {
+                let (flight, release, _) = spawn_blocked_flight(&sky_gate, "test-sky-on-space");
+                sky_release.set(Some(release));
+                Ok(flight)
+            },
+        );
+        assert_eq!(on_outcome.backend, Some(CaptureBackend::Skylight));
+        assert!(on_outcome.result.is_ok(), "{:?}", on_outcome.result);
+        assert_eq!(readbacks.get(), 1);
+        sky_release.take().unwrap().send(()).unwrap();
+        wait_until_gate_open(&sky_gate);
     }
 
     #[test]
