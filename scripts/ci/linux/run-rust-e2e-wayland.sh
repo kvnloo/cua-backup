@@ -169,8 +169,9 @@ elif [[ "${SESSION_KIND}" == gnome ]]; then
 elif [[ "${SESSION_KIND}" == kde ]]; then
   export XDG_CURRENT_DESKTOP=KDE
   export XDG_SESSION_DESKTOP=KDE
-  export KDE_SESSION_VERSION=6
-  export KDE_FULL_SESSION=true
+  # KDE_FULL_SESSION and KDE_SESSION_VERSION stay unset: without Plasma's own
+  # Qt theme installed, the pair makes KWin 6.6 crash in Qt's KDE theme.
+  unset KDE_FULL_SESSION KDE_SESSION_VERSION
 else
   export XDG_CURRENT_DESKTOP=sway
   export XDG_SESSION_DESKTOP=sway
@@ -372,8 +373,27 @@ wait_for() {
   done
 }
 
+if [[ "${SESSION_KIND}" == gnome || "${SESSION_KIND}" == kde ]]; then
+  require_tools gdbus pipewire wireplumber dbus-update-activation-environment
+  # As in a real login, PipeWire is up before the compositor: KWin connects to
+  # it for screen casts when it starts.
+  pipewire > "${DESKTOP_SERVICES_LOG}" 2>&1 &
+  PIPEWIRE_PID=$!
+  for _ in $(seq 100); do
+    [[ -S "${XDG_RUNTIME_DIR}/pipewire-0" ]] && break
+    sleep 0.1
+  done
+  if [[ ! -S "${XDG_RUNTIME_DIR}/pipewire-0" ]]; then
+    echo "PipeWire did not create its socket within 10 seconds" >&2
+    cat "${DESKTOP_SERVICES_LOG}" >&2
+    exit 1
+  fi
+  wireplumber >> "${DESKTOP_SERVICES_LOG}" 2>&1 &
+  WIREPLUMBER_PID=$!
+fi
+
 if [[ "${SESSION_KIND}" == gnome ]]; then
-  require_tools gnome-shell gsettings gdbus pipewire wireplumber dbus-update-activation-environment
+  require_tools gnome-shell gsettings
   # The user's own install step, against this session's settings.
   bash "${REPO_ROOT}/libs/cua-driver/wayland-helper/install.sh"
   gsettings set org.gnome.shell welcome-dialog-last-shown-version 999
@@ -385,7 +405,7 @@ if [[ "${SESSION_KIND}" == gnome ]]; then
   gnome-shell --headless --wayland --no-x11 --virtual-monitor 1920x1080 \
     > "${COMPOSITOR_LOG}" 2>&1 &
 elif [[ "${SESSION_KIND}" == kde ]]; then
-  require_tools kwin_wayland cmake kwriteconfig6 kbuildsycoca6 gdbus pipewire wireplumber dbus-update-activation-environment
+  require_tools kwin_wayland cmake kwriteconfig6 kbuildsycoca6
   # KWin serves screenshots and screen casts only while it composites with
   # OpenGL, and its virtual backend takes OpenGL only from a render node. The
   # vgem kernel module provides one that Mesa renders to in software.
@@ -404,6 +424,20 @@ elif [[ "${SESSION_KIND}" == kde ]]; then
     exit 1
   }
   kwriteconfig6 --file kdeglobals --group KDE --key AnimationDurationFactor 0
+  # KWin grants its restricted interfaces from the desktop entries in KDE's
+  # application cache, and that cache lists only applications a menu includes.
+  # Plasma's workspace package brings the menu; KWin alone has none, and then
+  # even KDE's own portal backend is refused.
+  mkdir -p "${XDG_CONFIG_HOME}/menus"
+  cat > "${XDG_CONFIG_HOME}/menus/applications.menu" <<'EOF'
+<!DOCTYPE Menu PUBLIC "-//freedesktop//DTD Menu 1.0//EN" "http://www.freedesktop.org/standards/menu-spec/1.0/menu.dtd">
+<Menu>
+  <Name>Applications</Name>
+  <DefaultAppDirs/>
+  <Include><All/></Include>
+</Menu>
+EOF
+  kbuildsycoca6 >> "${COMPOSITOR_LOG}" 2>&1
   # KWin's virtual backend takes CI=1 for KDE's own runners, where it opens a
   # fixed device node instead of the first usable one.
   env -u CI QT_PLUGIN_PATH="${kwin_helper_build}/bin${QT_PLUGIN_PATH:+:${QT_PLUGIN_PATH}}" \
@@ -585,11 +619,6 @@ if [[ "${SESSION_KIND}" == gnome || "${SESSION_KIND}" == kde ]]; then
   # portal's own dialogs need the compositor's socket.
   dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP \
     XDG_SESSION_DESKTOP XDG_SESSION_TYPE AT_SPI_BUS_ADDRESS GDK_BACKEND QT_QPA_PLATFORM
-  pipewire >> "${DESKTOP_SERVICES_LOG}" 2>&1 &
-  PIPEWIRE_PID=$!
-  wait_for "PipeWire" 10 test -S "${XDG_RUNTIME_DIR}/pipewire-0"
-  wireplumber >> "${DESKTOP_SERVICES_LOG}" 2>&1 &
-  WIREPLUMBER_PID=$!
 fi
 
 if [[ "${SESSION_KIND}" == gnome ]]; then

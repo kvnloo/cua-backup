@@ -21,7 +21,6 @@ TOKENS="${OPERATOR_HOME}/.config/cua-driver"
 
 mkdir -p -m 700 "${OPERATOR_HOME}"
 export CUA_DRIVER_RS_TELEMETRY_ENABLED=false
-export HOME="${OPERATOR_HOME}"
 export CUA_DRIVER_RS_HOME="${OPERATOR_HOME}/.cua-driver"
 
 fail() {
@@ -32,13 +31,15 @@ fail() {
 
 : > "${LOG}"
 if [[ "${CUA_E2E_COMPOSITOR}" == kwin ]]; then
-  # Before XDG_CONFIG_HOME moves: this also has KWin start the helper with
-  # every session, which belongs in the session's own kwinrc.
+  # Before HOME and XDG_CONFIG_HOME move: this also refreshes the application
+  # cache KWin reads and has KWin start the helper with every session, which
+  # belong to the session.
   "${DRIVER}" kwin-capture on >> "${LOG}" 2>&1 || fail "cua-driver kwin-capture on failed"
   "${DRIVER}" kwin-capture status | tee "${CUA_E2E_ARTIFACT_DIR}/kwin-capture-status.txt"
   grep -q '^kwin helper: loaded (protocol 2), starts with KWin$' \
     "${CUA_E2E_ARTIFACT_DIR}/kwin-capture-status.txt" || fail "KWin did not load the Cua helper"
 fi
+export HOME="${OPERATOR_HOME}"
 export XDG_CONFIG_HOME="${OPERATOR_HOME}/.config"
 
 daemon=""

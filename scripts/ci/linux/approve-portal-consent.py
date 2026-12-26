@@ -19,6 +19,7 @@ from gi.repository import Atspi, GLib  # noqa: E402
 # Portal backend -> (switch that must be on, button that grants).
 DIALOGS = {
     "xdg-desktop-portal-gnome": ("Allow Remote Interaction", "Share"),
+    "xdg-desktop-portal-kde": ("Allow restoring on future sessions", "Approve"),
 }
 MAX_DEPTH = 40
 
