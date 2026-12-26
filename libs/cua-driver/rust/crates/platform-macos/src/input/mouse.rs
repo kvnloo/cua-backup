@@ -781,11 +781,15 @@ impl Gesture {
 /// How a click posted to a pid must be delivered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PidClick {
-    /// Native AppKit/WebKit background click: leading `mouseMoved` plus target
-    /// down/up pairs with standard mouse pacing (no off-screen primer).
+    /// Default background click: leading `mouseMoved`, off-screen `(-1, -1)`
+    /// activation primer, and target down/up pairs. `WKWebView`/Tauri apps load
+    /// `WebKit.framework` from the dyld shared cache (invisible to VM-region
+    /// scans) and drop the first background click without the primer, so only
+    /// `JavaAwt` opts out.
     Background,
-    /// Chromium/Electron/CEF/GPUI background click: leading `mouseMoved`,
-    /// off-screen `(-1, -1)` activation primer, and target down/up pairs.
+    /// Explicitly classified Chromium/Electron/CEF/WebKit/Helium/GPUI
+    /// background click (uses the same off-screen activation primer as
+    /// [`Self::Background`]).
     BackgroundChromium,
     /// The target reads delivered `NSEvent` coordinates (Java AWT/Swing), and
     /// takes neither Chromium's activation primer nor its 1 ms tap.
@@ -843,11 +847,8 @@ pub fn click_pid(
         (PointerButton::Left, _, PidClick::JavaAwt) => {
             (background_route(), ClickRecipe::mouse(true, 0), count)
         }
-        (PointerButton::Left, _, PidClick::BackgroundChromium) => {
+        (PointerButton::Left, _, PidClick::BackgroundChromium | PidClick::Background) => {
             (background_route(), ClickRecipe::CHROMIUM, count)
-        }
-        (PointerButton::Left, _, PidClick::Background) => {
-            (background_route(), ClickRecipe::mouse(false, 3), count)
         }
         (PointerButton::Right, _, PidClick::JavaAwt) => {
             (background_route(), ClickRecipe::mouse(false, 0), 1)
@@ -1948,18 +1949,22 @@ mod tests {
     /// duplicate-delivery fix. This pins that sequence so the other pointer
     /// primitives can be held to the same shape.
     #[test]
-    fn background_left_click_posts_one_move_and_one_down_up_pair_through_skylight() {
+    fn background_left_click_includes_offscreen_primer_through_skylight() {
         let capture = Capture::start(true);
         click(in_window(), PointerButton::Left, PidClick::Background);
         assert_eq!(
             capture.posted(),
             [
                 Posted::new("MouseMoved", PostRoute::SkyLight, 0),
+                // Off-screen primer pair required by Chromium, Electron, and
+                // WKWebView/Tauri (whose WebKit.framework is in the dyld shared cache).
+                Posted::new("LeftMouseDown", PostRoute::SkyLight, 0),
+                Posted::new("LeftMouseUp", PostRoute::SkyLight, 0),
                 Posted::new("LeftMouseDown", PostRoute::SkyLight, 0),
                 Posted::new("LeftMouseUp", PostRoute::SkyLight, 0),
             ]
         );
-        assert_eq!(capture.locations(), [AT; 3]);
+        assert_eq!(capture.locations(), [AT, OFF_SCREEN, OFF_SCREEN, AT, AT]);
     }
 
     #[test]
@@ -1989,7 +1994,7 @@ mod tests {
         let capture = Capture::start(false);
         click(in_window(), PointerButton::Left, PidClick::Background);
         let posted = capture.posted();
-        assert_eq!(posted.len(), 3);
+        assert_eq!(posted.len(), 5);
         assert!(posted.iter().all(|p| p.route == PostRoute::PublicPid));
 
         drop(capture);

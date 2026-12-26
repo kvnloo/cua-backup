@@ -136,9 +136,15 @@ fn classify_java_awt_image_path(path: &str) -> bool {
     file.eq_ignore_ascii_case("libawt_lwawt.dylib")
 }
 
-/// Return `true` when `path` is a mapped Chromium, Electron, CEF, WebView2, or
-/// GPUI framework/library whose background left clicks require the off-screen
-/// activation primer.
+/// Return `true` when `path` is a mapped Chromium, Electron, CEF, WebView2,
+/// WebKit, Helium, or GPUI framework/library whose background left clicks
+/// require the off-screen activation primer.
+///
+/// Note that macOS ships system `WebKit.framework` (used by `WKWebView` and
+/// Tauri) inside the dyld shared cache, so VM-region walks do not observe it
+/// directly; background left clicks therefore default to `ClickRecipe::CHROMIUM`
+/// (excluding only Java AWT) in addition to matching uncached framework paths
+/// here.
 pub(crate) fn classify_chromium_primer_image_path(path: &str) -> bool {
     if path.is_empty() {
         return false;
@@ -148,8 +154,10 @@ pub(crate) fn classify_chromium_primer_image_path(path: &str) -> bool {
         "/electron framework.framework/",
         "/chromium embedded framework.framework/",
         "/mswebview2.framework/",
+        "/webkit.framework/",
         "/google chrome framework.framework/",
         "/chromium framework.framework/",
+        "/helium framework.framework/",
         "/brave browser framework.framework/",
         "/microsoft edge framework.framework/",
         "/vivaldi framework.framework/",
@@ -590,12 +598,14 @@ mod tests {
             "/Applications/App.app/Contents/Frameworks/MSWebView2.framework/MSWebView2",
             "/Applications/Brave Browser.app/Contents/Frameworks/Brave Browser Framework.framework/Brave Browser Framework",
             "/Applications/Microsoft Edge.app/Contents/Frameworks/Microsoft Edge Framework.framework/Microsoft Edge Framework",
+            "/Applications/Helium.app/Contents/Frameworks/Helium Framework.framework/Versions/A/Helium Framework",
+            "/System/Library/Frameworks/WebKit.framework/Versions/A/WebKit",
+            "/Applications/TauriApp.app/Contents/Frameworks/WebKit.framework/Versions/A/WebKit",
         ] {
             assert!(classify_chromium_primer_image_path(path), "{path}");
         }
         for path in [
             "",
-            "/System/Library/Frameworks/WebKit.framework/Versions/A/WebKit",
             "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",
             "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari",
             "/usr/lib/libSystem.B.dylib",

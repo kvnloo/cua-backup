@@ -512,7 +512,8 @@ pub(crate) fn walk_tree_reaching(
         // Launch-wait keeps its own `LaunchWait(timeout_ms)` ceiling, so total
         // elapsed time stays within `2 * timeout_ms` plus at most one clamped
         // IPC slice.
-        let setup_deadline = time_limit.map(|limit| Instant::now() + limit);
+        let mut setup_deadline = time_limit.map(|limit| Instant::now() + limit);
+        let mut chromium_enablement_budget_used = false;
         let mut launch_wait = LaunchWait::new(time_limit);
         let launch_wait_started = Instant::now();
         let mut waited_for_launch = false;
@@ -578,37 +579,64 @@ pub(crate) fn walk_tree_reaching(
             // web-content AX tree OFF and only build it once an assistive client
             // asks for it (#1616). `ensure_chromium_ax_enabled_within` checks
             // `is_chromium_family` before sending `AXManualAccessibility`, so
-            // native and WebKit apps pay zero AX IPCs. On a timeout or
-            // unresponsive Chromium app, short-circuit instead of cascading
-            // into `copy_top_level`.
-            if let Some(stop) =
-                super::enablement::ensure_chromium_ax_enabled_within(pid, *app, setup_deadline)
-            {
-                match finish_setup_stop(
-                    pid,
-                    window_id,
-                    stop,
-                    attempt_started,
-                    setup_deadline,
-                    &mut launch_wait,
-                    &mut waited_for_launch,
-                    &mut budget,
-                ) {
-                    Some(pause) => {
-                        std::thread::sleep(pause);
-                        continue;
-                    }
-                    None => {
-                        let scope = window_id.map(|_| WindowScope::AxUnresolved {
-                            ax_window_count: 0,
-                            ax_windows_error: (stop == AxIpcStop::AppUnresponsive)
-                                .then_some(kAXErrorCannotComplete),
-                        });
-                        return TreeWalkResult::empty(
-                            budget.outcome(),
-                            scope,
-                            waited_ms(waited_for_launch),
-                        );
+            // native and WebKit apps pay zero AX IPCs. Give first-time opt-in
+            // its own bounded materialization + settle budget separate from the
+            // caller's walk `time_limit` so a 1 s walk budget neither starves
+            // opt-in nor leaves 0 ms for walking native chrome. Only
+            // `AppUnresponsive` short-circuits the walk; a plain materialization
+            // timeout proceeds into `copy_top_level` with the walk's own budget.
+            let use_separate_enablement_budget =
+                time_limit.is_some() && !chromium_enablement_budget_used;
+            let enablement_deadline = chromium_enablement_deadline(
+                attempt_started,
+                time_limit,
+                chromium_enablement_budget_used,
+                setup_deadline,
+            );
+            chromium_enablement_budget_used = true;
+            let enablement_stop = super::enablement::ensure_chromium_ax_enabled_within(
+                pid,
+                *app,
+                enablement_deadline,
+            );
+            match resolve_chromium_enablement(
+                enablement_stop,
+                use_separate_enablement_budget,
+                Instant::now(),
+                time_limit,
+                setup_deadline,
+            ) {
+                ChromiumEnablementDecision::Proceed {
+                    setup_deadline: next_deadline,
+                } => {
+                    setup_deadline = next_deadline;
+                }
+                ChromiumEnablementDecision::ShortCircuit(stop) => {
+                    match finish_setup_stop(
+                        pid,
+                        window_id,
+                        stop,
+                        attempt_started,
+                        setup_deadline,
+                        &mut launch_wait,
+                        &mut waited_for_launch,
+                        &mut budget,
+                    ) {
+                        Some(pause) => {
+                            std::thread::sleep(pause);
+                            continue;
+                        }
+                        None => {
+                            let scope = window_id.map(|_| WindowScope::AxUnresolved {
+                                ax_window_count: 0,
+                                ax_windows_error: Some(kAXErrorCannotComplete),
+                            });
+                            return TreeWalkResult::empty(
+                                budget.outcome(),
+                                scope,
+                                waited_ms(waited_for_launch),
+                            );
+                        }
                     }
                 }
             }
@@ -867,6 +895,46 @@ fn resolve_cached_window_id<K: Eq + std::hash::Hash>(
         return Ok(cached);
     }
     lookup()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChromiumEnablementDecision {
+    Proceed { setup_deadline: Option<Instant> },
+    ShortCircuit(AxIpcStop),
+}
+
+fn chromium_enablement_deadline(
+    now: Instant,
+    time_limit: Option<std::time::Duration>,
+    budget_used: bool,
+    setup_deadline: Option<Instant>,
+) -> Option<Instant> {
+    time_limit?;
+    if budget_used {
+        setup_deadline
+    } else {
+        Some(now + super::enablement::enablement_budget())
+    }
+}
+
+fn resolve_chromium_enablement(
+    stop: Option<AxIpcStop>,
+    used_separate_budget: bool,
+    now: Instant,
+    time_limit: Option<std::time::Duration>,
+    setup_deadline: Option<Instant>,
+) -> ChromiumEnablementDecision {
+    if stop == Some(AxIpcStop::AppUnresponsive) {
+        return ChromiumEnablementDecision::ShortCircuit(AxIpcStop::AppUnresponsive);
+    }
+    let next_deadline = if used_separate_budget {
+        time_limit.map(|limit| now + limit)
+    } else {
+        setup_deadline
+    };
+    ChromiumEnablementDecision::Proceed {
+        setup_deadline: next_deadline,
+    }
 }
 
 /// Decide whether a setup-phase [`AxIpcStop`] returns immediately or retries
@@ -2689,6 +2757,68 @@ mod tests {
         }));
         assert!(caught.is_err());
         assert_eq!(panicked.current.get(), 0.0);
+    }
+
+    #[test]
+    fn chromium_enablement_uses_separate_budget_and_only_short_circuits_unresponsive() {
+        use std::time::Duration;
+
+        let t0 = Instant::now();
+        let walk_limit = Duration::from_millis(1_000);
+        let initial_setup = Some(t0 + walk_limit);
+        let budget = super::super::enablement::enablement_budget();
+        assert_eq!(budget, Duration::from_millis(4_500));
+
+        // First call gets the full materialization + settle budget regardless
+        // of the shorter 1 s walk budget.
+        assert_eq!(
+            chromium_enablement_deadline(t0, Some(walk_limit), false, initial_setup),
+            Some(t0 + budget)
+        );
+        // Subsequent retry iterations reuse the existing setup deadline rather
+        // than stacking another enablement budget.
+        assert_eq!(
+            chromium_enablement_deadline(t0, Some(walk_limit), true, initial_setup),
+            initial_setup
+        );
+        // Unbounded walks stay unbounded.
+        assert_eq!(chromium_enablement_deadline(t0, None, false, None), None);
+
+        // Even after enablement takes 2.5 s (past the initial 1 s setup_deadline),
+        // both success and a plain materialization timeout proceed into the
+        // native walk with a fresh `walk_limit` budget.
+        let after_ok = t0 + Duration::from_millis(2_500);
+        assert_eq!(
+            resolve_chromium_enablement(None, true, after_ok, Some(walk_limit), initial_setup),
+            ChromiumEnablementDecision::Proceed {
+                setup_deadline: Some(after_ok + walk_limit),
+            }
+        );
+        let after_timeout = t0 + budget;
+        assert_eq!(
+            resolve_chromium_enablement(
+                Some(AxIpcStop::Timeout),
+                true,
+                after_timeout,
+                Some(walk_limit),
+                initial_setup,
+            ),
+            ChromiumEnablementDecision::Proceed {
+                setup_deadline: Some(after_timeout + walk_limit),
+            }
+        );
+
+        // `AppUnresponsive` still short-circuits the walk immediately.
+        assert_eq!(
+            resolve_chromium_enablement(
+                Some(AxIpcStop::AppUnresponsive),
+                true,
+                after_ok,
+                Some(walk_limit),
+                initial_setup,
+            ),
+            ChromiumEnablementDecision::ShortCircuit(AxIpcStop::AppUnresponsive)
+        );
     }
 
     #[test]

@@ -3204,11 +3204,28 @@ fn run_same_title_tabs(spec: &BrowserSpec) {
                 assert!(tabs
                     .iter()
                     .any(|tab| tab["url"] == second_server.page_url()));
-                assert!(
-                    tabs.iter().all(|tab| tab["active"].is_null()),
-                    "same-title selection must be unknown instead of guessed: {}",
-                    rebound.raw
-                );
+                if tabs.iter().any(|tab| !tab["active"].is_null()) {
+                    assert_eq!(
+                        tabs.iter().filter(|tab| tab["active"] == true).count(),
+                        1,
+                        "same-title selection must identify exactly one active tab: {}",
+                        rebound.raw
+                    );
+                    assert!(
+                        tabs.iter().any(|tab| {
+                            tab["url"] == fixture.server.page_url() && tab["active"] == true
+                        }),
+                        "front same-title tab must be active when visibility resolves: {}",
+                        rebound.raw
+                    );
+                    assert!(
+                        tabs.iter().any(|tab| {
+                            tab["url"] == second_server.page_url() && tab["active"] == false
+                        }),
+                        "background same-title tab must be inactive when visibility resolves: {}",
+                        rebound.raw
+                    );
+                }
                 Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
             })
         },

@@ -294,6 +294,7 @@ pub enum CaptureAttemptOutcome {
     Error,
     Empty,
     Busy,
+    Stalled,
     Disabled,
     SkippedBudget,
 }
@@ -1004,7 +1005,8 @@ impl NativeWorkerError {
 
     fn outcome(&self) -> CaptureAttemptOutcome {
         match self {
-            Self::Stalled(_) | Self::Busy(_) => CaptureAttemptOutcome::Busy,
+            Self::Stalled(_) => CaptureAttemptOutcome::Stalled,
+            Self::Busy(_) => CaptureAttemptOutcome::Busy,
             Self::TimedOut(_) => CaptureAttemptOutcome::Timeout,
             Self::Failed(_) => CaptureAttemptOutcome::Error,
         }
@@ -3038,11 +3040,11 @@ fn should_skip_screencapture_fallback(
 ) -> Option<(CaptureAttemptOutcome, &'static str)> {
     if matches!(
         sck_outcome,
-        Some(CaptureAttemptOutcome::Timeout | CaptureAttemptOutcome::Busy)
+        Some(CaptureAttemptOutcome::Timeout | CaptureAttemptOutcome::Stalled)
     ) {
         return Some((
             CaptureAttemptOutcome::SkippedBudget,
-            "skipped screencapture after ScreenCaptureKit timeout or congestion",
+            "skipped screencapture after ScreenCaptureKit timeout or stall",
         ));
     }
     if has_following_fallback && remaining < MIN_SCREENCAPTURE_FALLBACK_BUDGET {
@@ -3140,6 +3142,7 @@ fn spawn_sck_window_worker(
 
 fn spawn_skylight_window_worker(
     window_id: u32,
+    expected_bounds: Option<crate::windows::WindowBounds>,
     sender: std::sync::mpsc::Sender<RaceEvent>,
 ) -> Result<SingleFlightFlight, BackendAttemptError> {
     SKYLIGHT_CAPTURE_GATE
@@ -3159,7 +3162,11 @@ fn spawn_skylight_window_worker(
                 };
                 RaceEvent::Skylight(mapped)
             },
-            move |_| autoreleasepool(|_| screenshot_window_bytes_skylight(window_id)),
+            move |_| {
+                autoreleasepool(|_| {
+                    screenshot_window_bytes_skylight_for_bounds(window_id, expected_bounds.as_ref())
+                })
+            },
         )
         .map_err(|err| map_skylight_worker_error(map_unanswered_worker("SkyLight", err)))
 }
@@ -3241,6 +3248,7 @@ fn capture_on_space(
     deadline: Instant,
 ) -> WindowCaptureOutcome {
     let started = Instant::now();
+    let skylight_bounds = preflight.as_ref().map(|window| window.bounds.clone());
     let (tx, rx) = std::sync::mpsc::channel::<RaceEvent>();
     let sck_tx = tx.clone();
     let sky_tx = tx;
@@ -3266,7 +3274,7 @@ fn capture_on_space(
             spawn_sck_window_worker(wid, preflight, max_dim, full_deadline, sck_tx)
         },
         screenshot_window_bytes_shell_within,
-        move |wid, _deadline| spawn_skylight_window_worker(wid, sky_tx),
+        move |wid, _deadline| spawn_skylight_window_worker(wid, skylight_bounds, sky_tx),
     );
     if outcome.backend == Some(CaptureBackend::Screencapturekit) && outcome.result.is_ok() {
         CAPTURE_WARMUP.mark_ready(elapsed_ms(started));
@@ -3702,6 +3710,7 @@ pub(crate) fn screenshot_window_image_within(
     let shell_disabled = screencapture_disabled();
     let mut outcome = if off_space {
         let mut preflight = preflight;
+        let skylight_bounds = preflight.as_ref().map(|window| window.bounds.clone());
         capture_window_with_budget_for_shell(
             window_id,
             true,
@@ -3711,7 +3720,13 @@ pub(crate) fn screenshot_window_image_within(
                 screenshot_window_bytes_sck_within(wid, preflight.take(), max_dim, attempt_deadline)
             },
             screenshot_window_bytes_shell_within,
-            screenshot_window_bytes_skylight_within,
+            move |wid, attempt_deadline| {
+                screenshot_window_bytes_skylight_within(
+                    wid,
+                    skylight_bounds.clone(),
+                    attempt_deadline,
+                )
+            },
         )
     } else {
         capture_on_space(window_id, shell_disabled, preflight, max_dim, deadline)
@@ -3726,7 +3741,8 @@ pub(crate) fn screenshot_window_image_within(
 /// When another enabled fallback remains, each backend gets a capped share of
 /// the remaining budget via [`backend_deadline`] so a slow backend cannot
 /// starve later fallbacks; `/usr/sbin/screencapture` is skipped after a
-/// ScreenCaptureKit timeout or busy refusal. Once `deadline` expires,
+/// ScreenCaptureKit timeout or stall refusal (not healthy concurrent `Busy`).
+/// Once `deadline` expires,
 /// remaining backends are skipped without starting.
 #[cfg(test)]
 fn capture_window_with_budget<N, F, S>(
@@ -3899,6 +3915,7 @@ where
 /// intact.
 fn screenshot_window_bytes_skylight_within(
     window_id: u32,
+    expected_bounds: Option<crate::windows::WindowBounds>,
     deadline: Instant,
 ) -> Result<CapturedImage, BackendAttemptError> {
     let timeout = remaining_budget(deadline).unwrap_or(Duration::ZERO);
@@ -3907,17 +3924,46 @@ fn screenshot_window_bytes_skylight_within(
         "cua-skylight-window-capture",
         "SkyLight",
         timeout,
-        move || screenshot_window_bytes_skylight(window_id),
+        move || screenshot_window_bytes_skylight_for_bounds(window_id, expected_bounds.as_ref()),
     )
     .map_err(map_skylight_worker_error)
 }
 
-/// Off-Space capture through `SLSHWCaptureWindowList` (see module docs).
-fn screenshot_window_bytes_skylight(window_id: u32) -> anyhow::Result<CapturedImage> {
+/// Reject a SkyLight backing-store frame whose dimensions are clipped or
+/// incoherent against known preflight bounds (for example, an overhanging
+/// window clipped to the display edge), so it never surfaces as a valid frame
+/// or poisons downstream coordinate-frame validation.
+fn validate_skylight_frame_bounds(
+    window_id: u32,
+    expected_bounds: Option<&crate::windows::WindowBounds>,
+    image: &CapturedImage,
+) -> anyhow::Result<()> {
+    let Some(bounds) = expected_bounds.filter(|b| b.width > 0.0 && b.height > 0.0) else {
+        return Ok(());
+    };
+    let (width, height) = image.dimensions()?;
+    crate::tools::px_frame::validate_capture_frame(window_id, bounds, width, height)
+        .map(|_| ())
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "SLSHWCaptureWindowList returned a display-clipped or incoherent frame: {err:?}"
+            )
+        })
+}
+
+/// Capture through `SLSHWCaptureWindowList` (see module docs), validating
+/// pixel dimensions against `expected_bounds` when known.
+fn screenshot_window_bytes_skylight_for_bounds(
+    window_id: u32,
+    expected_bounds: Option<&crate::windows::WindowBounds>,
+) -> anyhow::Result<CapturedImage> {
     let image = crate::input::skylight::hw_capture_window(window_id).ok_or_else(|| {
         anyhow::anyhow!("SLSHWCaptureWindowList returned no image for window {window_id}")
     })?;
-    core_cgimage_to_rgba(&image, &format!("window {window_id}")).map(CapturedImage::Rgba)
+    let captured =
+        core_cgimage_to_rgba(&image, &format!("window {window_id}")).map(CapturedImage::Rgba)?;
+    validate_skylight_frame_bounds(window_id, expected_bounds, &captured)?;
+    Ok(captured)
 }
 
 /// Read a CoreGraphics image of any pixel layout as straight-alpha RGBA8.
@@ -7645,14 +7691,50 @@ mod tests {
     }
 
     #[test]
-    fn sck_busy_skips_screencapture_and_sck_timeout_leaves_skylight_gate_idle() {
+    fn sck_busy_uses_screencapture_while_stalled_and_timeout_skip_it() {
         let t0 = Instant::now();
-        let clock = Cell::new(t0);
         let deadline = t0 + Duration::from_millis(5_000);
+
+        // Healthy concurrent `Busy` contention must still fall back to
+        // `screencapture` instead of jumping straight to SkyLight.
+        let clock = Cell::new(t0);
+        let shell_calls = Cell::new(0u32);
+        let sky_calls = Cell::new(0u32);
+        let outcome = capture_on_space_with(
+            54,
+            false,
+            deadline,
+            || clock.get(),
+            |_| panic!("must not wait on channel when start_sck fails fast"),
+            |_, _| {
+                Err(BackendAttemptError {
+                    outcome: CaptureAttemptOutcome::Busy,
+                    error: anyhow::anyhow!("capture already in flight"),
+                })
+            },
+            |wid, _| {
+                shell_calls.set(shell_calls.get() + 1);
+                clock.set(t0 + Duration::from_millis(50));
+                Ok(png(format!("shell-{wid}").into_bytes()))
+            },
+            |_, _| {
+                sky_calls.set(sky_calls.get() + 1);
+                Err(backend_err("skylight must not run when shell succeeds"))
+            },
+        );
+        assert_eq!(outcome.backend, Some(CaptureBackend::Screencapture));
+        assert_eq!(outcome.result.unwrap(), png(b"shell-54".to_vec()));
+        assert_eq!(shell_calls.get(), 1);
+        assert_eq!(sky_calls.get(), 0);
+        assert_eq!(outcome.attempts[0].outcome, CaptureAttemptOutcome::Busy);
+        assert_eq!(outcome.attempts[1].outcome, CaptureAttemptOutcome::Ok);
+
+        // A `Stalled` worker (timed-out worker still holding the gate) skips
+        // `screencapture` and falls through to SkyLight.
+        let clock = Cell::new(t0);
         let sky_gate = open_gate();
         let sky_release = Cell::new(None);
         let shell_calls = Cell::new(0u32);
-
         let outcome = capture_on_space_with(
             55,
             false,
@@ -7666,13 +7748,13 @@ mod tests {
             },
             |_, _| {
                 Err(BackendAttemptError {
-                    outcome: CaptureAttemptOutcome::Busy,
+                    outcome: CaptureAttemptOutcome::Stalled,
                     error: anyhow::anyhow!("still blocked"),
                 })
             },
             |_, _| {
                 shell_calls.set(shell_calls.get() + 1);
-                Err(backend_err("shell must be skipped when SCK is busy"))
+                Err(backend_err("shell must be skipped when SCK is stalled"))
             },
             |_, _| {
                 let (flight, release, _) = spawn_blocked_flight(&sky_gate, "test-sky-solo");
@@ -7682,7 +7764,7 @@ mod tests {
         );
         assert_eq!(outcome.backend, Some(CaptureBackend::Skylight));
         assert_eq!(shell_calls.get(), 0);
-        assert_eq!(outcome.attempts[0].outcome, CaptureAttemptOutcome::Busy);
+        assert_eq!(outcome.attempts[0].outcome, CaptureAttemptOutcome::Stalled);
         assert_eq!(
             outcome.attempts[1].outcome,
             CaptureAttemptOutcome::SkippedBudget
@@ -7746,6 +7828,33 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .unwrap());
         wait_until_gate_open(&sck_gate);
+    }
+
+    #[test]
+    fn skylight_frame_validation_rejects_display_clipped_overhanging_window() {
+        let rgba = |width: u32, height: u32| {
+            CapturedImage::Rgba(RgbaFrame {
+                width,
+                height,
+                rgba: vec![255; (width as usize) * (height as usize) * 4],
+            })
+        };
+        let bounds = crate::windows::WindowBounds {
+            x: 0.0,
+            y: 25.0,
+            width: 700.0,
+            height: 892.0,
+        };
+        let clipped_1x = validate_skylight_frame_bounds(77, Some(&bounds), &rgba(700, 737))
+            .expect_err("display-clipped 1x SkyLight frame must be rejected");
+        assert!(
+            clipped_1x.to_string().contains("display-clipped"),
+            "{clipped_1x}"
+        );
+        assert!(validate_skylight_frame_bounds(77, Some(&bounds), &rgba(1400, 1474)).is_err());
+        assert!(validate_skylight_frame_bounds(77, Some(&bounds), &rgba(700, 892)).is_ok());
+        assert!(validate_skylight_frame_bounds(77, Some(&bounds), &rgba(1400, 1784)).is_ok());
+        assert!(validate_skylight_frame_bounds(77, None, &rgba(700, 737)).is_ok());
     }
 
     #[test]
@@ -8700,7 +8809,7 @@ mod tests {
         assert!(matches!(stalled_worker, NativeWorkerError::Stalled(_)));
         assert_eq!(
             map_sck_worker_error(9, stalled_worker).outcome,
-            CaptureAttemptOutcome::Busy
+            CaptureAttemptOutcome::Stalled
         );
         hang_release_tx.send(()).unwrap();
         wait_until_gate_open(&gate);

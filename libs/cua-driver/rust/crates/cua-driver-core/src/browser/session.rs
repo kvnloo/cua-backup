@@ -1299,8 +1299,8 @@ fn shows(native: &str, page: &str) -> bool {
 }
 
 /// The browser windows that may be `native`, by place, then title, then by the
-/// tab they show. Only a window whose matching tabs all say they are hidden is
-/// ruled out by its tabs.
+/// tab they show. A window whose matching tabs all say they are hidden is ruled
+/// out only when that same window visibly shows a different-title tab.
 fn candidates(native: &NativeWindow, alone: bool, pages: &[Listed]) -> Vec<Vec<Listed>> {
     let mut windows: Vec<Vec<Listed>> = Vec::new();
     for page in pages.iter().cloned() {
@@ -1324,22 +1324,16 @@ fn candidates(native: &NativeWindow, alone: bool, pages: &[Listed]) -> Vec<Vec<L
         windows.retain(|window| window.iter().any(|page| titled(&page)));
     }
     if windows.len() > 1 {
-        let matched = shows_match(native, windows.iter().flatten());
         let possible = |window: &Vec<Listed>| {
             let hidden = |page: &Listed| page.visible == Some(false);
             let other = |page: &Listed| page.visible == Some(true) && !titled(&page);
-            !window.iter().filter(titled).all(hidden) || !(matched || window.iter().any(other))
+            !window.iter().filter(titled).all(hidden) || !window.iter().any(other)
         };
         if windows.iter().any(possible) {
             windows.retain(possible);
         }
     }
     windows
-}
-
-/// Whether a visible page has the native window's title.
-fn shows_match<'a>(native: &NativeWindow, mut pages: impl Iterator<Item = &'a Listed>) -> bool {
-    pages.any(|page| page.visible == Some(true) && shows(&native.title, &page.title))
 }
 
 fn only(mut windows: Vec<Vec<Listed>>) -> Refused<Vec<Listed>> {
@@ -1432,13 +1426,26 @@ async fn resolve_pages(
     let mut pages = list_pages(cdp).await?;
     let titled = |page: &Listed| shows(&native.title, &page.title);
     let mut windows = candidates(native, alone, &pages);
-    // The matching tabs first. When none is visible, a covered window may say
-    // so of every tab while another window shows some other tab.
+    // Probe matching tabs first, then non-matching tabs on any sibling whose
+    // matching tabs are all hidden. A hidden matching tab alone cannot exclude
+    // a window because an occluded window reports `hidden` for its active tab
+    // too; only a visible non-matching tab on that same window rules it out.
     for every in [false, true] {
-        if !may_ask || windows.len() < 2 || every && shows_match(native, windows.iter().flatten()) {
+        if !may_ask || windows.len() < 2 {
             break;
         }
-        let among: Vec<_> = windows.iter().flatten().map(|p| p.target.clone()).collect();
+        let among: Vec<_> = windows
+            .iter()
+            .filter(|window| {
+                !every
+                    || window
+                        .iter()
+                        .filter(|page| titled(page))
+                        .all(|page| page.visible == Some(false))
+            })
+            .flatten()
+            .map(|p| p.target.clone())
+            .collect();
         let wanted = |page: &Listed| among.contains(&page.target) && (every || titled(page));
         ask_visibility(cdp, &mut pages, wanted).await;
         windows = candidates(native, alone, &pages);
@@ -1944,9 +1951,19 @@ mod tests {
             (
                 "only the matching tabs were asked",
                 [yes, None, no, None],
-                true,
+                false,
             ),
             ("A is covered and B shows Docs", [no, no, no, yes], true),
+            (
+                "A is occluded behind B and both show Inbox",
+                [no, no, yes, no],
+                false,
+            ),
+            (
+                "B is occluded behind A and both show Inbox",
+                [yes, no, no, no],
+                false,
+            ),
             ("both show Inbox", [yes, no, yes, no], false),
             ("B did not answer", [yes, no, None, None], false),
         ] {
@@ -1962,6 +1979,17 @@ mod tests {
             };
             assert_eq!(matched(&native, false, &pages), expected, "{what}");
         }
+    }
+
+    #[test]
+    fn occluded_same_bounds_same_title_window_stays_ambiguous() {
+        let [a, b] = [Some((1, at(0.0))), Some((2, at(0.0)))];
+        let native = native("Inbox - Google Chrome");
+        let pages = [seen("Inbox", a, Some(false)), seen("Inbox", b, Some(true))];
+        assert_eq!(
+            matched(&native, false, &pages),
+            Err(Code::BrowserBindingAmbiguous)
+        );
     }
 
     #[test]

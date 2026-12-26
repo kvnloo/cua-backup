@@ -613,6 +613,37 @@ fn record_screenshot_only_failure(
     )
 }
 
+/// Publish a verified non-JPEG window PNG to the capture registry for pixel
+/// actions. Matches Linux and Windows by skipping only `observation_only` and
+/// JPEG reads, so an `AxUnresolved` read (which retires stale AX tokens and has
+/// `snapshot_id == None`) still receives a `capture_id`.
+fn publish_verified_window_capture(
+    bindings: &super::capture_binding::MacCaptureBindings,
+    call: &cua_driver_core::call::Call,
+    pid: i32,
+    window_id: u32,
+    observation_only: bool,
+    jpeg: bool,
+    screenshot: Option<&mut WindowCapture>,
+) -> Result<Option<String>, ToolResult> {
+    if observation_only || jpeg {
+        return Ok(None);
+    }
+    let Some(shot) = screenshot else {
+        return Ok(None);
+    };
+    bindings
+        .publish_window(
+            call,
+            pid,
+            window_id,
+            std::mem::take(&mut shot.bytes),
+            shot.image.size,
+            shot.image.original,
+        )
+        .map(Some)
+}
+
 /// Choose which row update to pass to `Observations` for `window_scope`.
 /// `NotFound` and `OwnerPidMismatch` must already have been refused before
 /// reaching snapshot storage. `AxUnresolved` retires stale AX element tokens
@@ -2650,22 +2681,20 @@ impl super::backend::Native {
             frame_input,
         );
         let snapshot_id = update.id;
-        // The capture registry holds PNG captures only; a JPEG read mints none.
-        let capture_id = match (snapshot_id, screenshot.as_mut().filter(|_| !jpeg)) {
-            (Some(_), Some(shot)) => {
-                match self.state.capture_bindings.publish_window(
-                    &call,
-                    pid,
-                    window_id,
-                    std::mem::take(&mut shot.bytes),
-                    shot.image.size,
-                    shot.image.original,
-                ) {
-                    Ok(capture_id) => Some(capture_id),
-                    Err(error) => return error,
-                }
-            }
-            _ => None,
+        // The capture registry holds PNG captures for actionable reads (not
+        // `observation_only` or JPEG), even when `snapshot_id` is `None` (such
+        // as `WindowScope::AxUnresolved`, which retires stale AX tokens).
+        let capture_id = match publish_verified_window_capture(
+            &self.state.capture_bindings,
+            &call,
+            pid,
+            window_id,
+            observation_only,
+            jpeg,
+            screenshot.as_mut(),
+        ) {
+            Ok(capture_id) => capture_id,
+            Err(error) => return error,
         };
 
         let mut tree = Projection::new(
@@ -5364,6 +5393,92 @@ mod tests {
             .screenshot_context(42, Some(7), Some("s1"))
             .expect("verified screenshot must remain recorded for pixel actions");
         assert_eq!(ctx.scale, 1.0);
+
+        let png_bytes = cua_driver_core::image_utils::encode_rgba_to_png(&[255; 16], 2, 2)
+            .expect("encode test png");
+        let make_shot = || {
+            let image = cua_driver_core::os_backend::WindowImage::encode(
+                &png_bytes,
+                (2, 2),
+                (4, 4),
+                cua_driver_core::image_utils::ScreenshotEncoding::Png,
+                None,
+            )
+            .expect("encode window image");
+            WindowCapture {
+                image,
+                bytes: png_bytes.clone(),
+                bounds: crate::windows::WindowBounds {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 2.0,
+                    height: 2.0,
+                },
+                scale: 2.0,
+            }
+        };
+        let call = cua_driver_core::call::Call::parse(&json!({ "_session_id": "s1" }));
+        let mut shot = make_shot();
+        let minted = publish_verified_window_capture(
+            &state.capture_bindings,
+            &call,
+            42,
+            7,
+            false,
+            false,
+            Some(&mut shot),
+        )
+        .expect("publish capture on AxUnresolved");
+        assert!(
+            minted.is_some(),
+            "verified PNG must mint capture_id even when snapshot_id is None"
+        );
+        let mut structured = json!({});
+        shot.image
+            .publish(&mut structured, &default_test_view(), true, minted.clone());
+        assert_eq!(structured["capture_id"], json!(minted.unwrap()));
+
+        let mut obs_shot = make_shot();
+        assert_eq!(
+            publish_verified_window_capture(
+                &state.capture_bindings,
+                &call,
+                42,
+                7,
+                true,
+                false,
+                Some(&mut obs_shot)
+            )
+            .unwrap(),
+            None
+        );
+        let mut jpeg_shot = make_shot();
+        assert_eq!(
+            publish_verified_window_capture(
+                &state.capture_bindings,
+                &call,
+                42,
+                7,
+                false,
+                true,
+                Some(&mut jpeg_shot)
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            publish_verified_window_capture(
+                &state.capture_bindings,
+                &call,
+                42,
+                7,
+                false,
+                false,
+                None
+            )
+            .unwrap(),
+            None
+        );
     }
 
     #[test]

@@ -1268,9 +1268,41 @@ async fn same_bounds_windows_bind_by_visible_tab_instead_of_background_tab() {
     assert_eq!(titles, ["Inbox", "Notes"]);
     assert_eq!(state["tabs"][0]["active"], true);
     assert_eq!(state["tabs"][1]["active"], false);
-    // Only the two title-matching tabs needed probing, and both detached cleanly.
-    assert_eq!(f.calls("Target.attachToTarget"), 2);
-    assert_eq!(f.calls("Target.detachFromTarget"), 2);
+    // Pass 1 probes the two title-matching tabs (a1, b1); pass 2 probes b2
+    // (the only non-matching tab on the sibling whose matching tab was hidden)
+    // to confirm B shows Docs rather than being occluded, leaving a2 untouched.
+    assert_eq!(f.calls("Target.attachToTarget"), 3);
+    assert_eq!(f.calls("Target.detachFromTarget"), 3);
+}
+
+#[tokio::test]
+async fn same_bounds_windows_stay_ambiguous_when_one_same_title_window_is_occluded() {
+    let f = fixture(CHROME, |os, _| {
+        os.windows.lock().unwrap()[0].title = "Inbox - Google Chrome".into();
+        let mut browser = os.browser.lock().unwrap();
+        browser.pages = vec![
+            ("a1", "Inbox", Some((1, AT))),
+            ("a2", "Notes", Some((1, AT))),
+            ("b1", "Inbox", Some((2, AT))),
+            ("b2", "Docs", Some((2, AT))),
+        ];
+        // Window 1 is occluded behind Window 2: all its tabs report hidden,
+        // while Window 2 visibly displays Inbox (not a different-title tab).
+        browser.visible.insert("a1", false);
+        browser.visible.insert("a2", false);
+        browser.visible.insert("b1", true);
+        browser.visible.insert("b2", false);
+    })
+    .await;
+    let run = session("same-bounds-occluded");
+    assert_eq!(f.attach(&run).await["status"], "ok");
+    let state = f.state(&run).await;
+    assert_eq!(
+        state["refusal"]["code"], "browser_binding_ambiguous",
+        "{state}"
+    );
+    assert_eq!(f.calls("Target.attachToTarget"), 3);
+    assert_eq!(f.calls("Target.detachFromTarget"), 3);
 }
 
 #[tokio::test]

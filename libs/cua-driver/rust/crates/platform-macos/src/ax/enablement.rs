@@ -36,6 +36,14 @@ use super::responsiveness::{
 const CHROMIUM_SETTLE_MAX_SECONDS: f64 = 0.5;
 const CHROMIUM_SETTLE_POLL_SECONDS: f64 = 0.05;
 const MATERIALIZE_TIMEOUT_SECONDS: f64 = 4.0;
+
+/// Bounded budget for first-time Chromium `AXManualAccessibility`
+/// materialization plus post-materialization settle, kept separate from a
+/// caller's shorter tree-walk `time_limit`.
+pub(crate) fn enablement_budget() -> Duration {
+    Duration::from_secs_f64(MATERIALIZE_TIMEOUT_SECONDS + CHROMIUM_SETTLE_MAX_SECONDS)
+}
+
 const MATERIALIZE_POLL_SECONDS: f64 = 0.1;
 const MATERIALIZE_MAX_ATTEMPTS: u32 = 3;
 const MATERIALIZE_RETRY_BACKOFF_SECONDS: f64 = 30.0;

@@ -26,12 +26,13 @@ pub(crate) enum PixelClickRoute {
     /// move the hardware pointer to the mapped global point, and post through
     /// the global HID event tap. The pointer stays at the target.
     ForegroundHid,
-    /// Background delivery routed to the target pid using standard mouse pacing
-    /// (no off-screen Chromium activation primer). The hardware pointer is
-    /// never moved, so the result stays "not driver-verified".
+    /// Background delivery routed to the target pid using the off-screen
+    /// activation primer (needed for `WKWebView`/Tauri apps whose
+    /// `WebKit.framework` lives in the dyld shared cache). The hardware pointer
+    /// is never moved, so the result stays "not driver-verified".
     BackgroundPid,
-    /// Background delivery routed to a Chromium/Electron/CEF/GPUI pid using the
-    /// off-screen activation primer before the target press.
+    /// Background delivery routed to a Chromium/Electron/CEF/WebKit/Helium/GPUI
+    /// pid using the off-screen activation primer before the target press.
     BackgroundChromium,
     /// AWT accepts native mouse events without the Chromium activation primer.
     BackgroundJavaAwt,
