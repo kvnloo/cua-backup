@@ -16,7 +16,8 @@
 
 use crate::ax::{
     bindings::{self, AXUIElementRef, Ax},
-    main_thread::{dispatch_main_uncancellable, main_queue_available},
+    enablement::{live_process_start_stamp, ProcessStartStamp},
+    main_thread::{dispatch_main_uncancellable, main_queue_available, main_queue_pumped},
 };
 use crate::window_kind::AX_READ_TIMEOUT_SECONDS;
 use core_foundation::{
@@ -33,7 +34,7 @@ use std::{
     collections::HashSet,
     ffi::c_void,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc, Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
@@ -41,9 +42,11 @@ use std::{
 
 const WATCH_WAIT_TIMEOUT: Duration = Duration::from_millis(1000);
 const AX_SUBSCRIBE_TIMEOUT_SECONDS: f32 = 1.0;
+const AX_OPTIONAL_SUBSCRIBE_TIMEOUT_SECONDS: f32 = 0.25;
 const AX_TEARDOWN_TIMEOUT_SECONDS: f32 = 0.25;
 const AX_RETRY_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const AX_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(5);
+const AX_RETRY_WARN_INTERVAL: Duration = Duration::from_secs(60);
 const MAIN_QUEUE_ATTACH_TIMEOUT: Duration = Duration::from_millis(500);
 const MAIN_QUEUE_DETACH_TIMEOUT: Duration = Duration::from_millis(500);
 const DISPATCH_QUEUE_CAPACITY: usize = 1024;
@@ -54,6 +57,20 @@ const REQUIRED_NOTIFICATIONS: &[&str] = &[
     "AXFocusedWindowChanged",
     "AXWindowCreated",
     "AXUIElementDestroyed",
+];
+
+const OPTIONAL_NOTIFICATIONS: &[&str] = &[
+    "AXFocusedUIElementChanged",
+    "AXMainWindowChanged",
+    "AXApplicationActivated",
+    "AXApplicationDeactivated",
+    "AXWindowMiniaturized",
+    "AXWindowDeminiaturized",
+    "AXMoved",
+    "AXResized",
+    "AXSheetCreated",
+    "AXMenuOpened",
+    "AXMenuClosed",
 ];
 
 // Register required notifications first so a transient timeout or permanent
@@ -97,6 +114,16 @@ static CURRENT_GENERATION: AtomicU64 = AtomicU64::new(0);
 static FOCUSED_UI_ELEMENT_EPOCH: AtomicU64 = AtomicU64::new(0);
 static DISPATCH_OVERFLOW_DROPPED: AtomicU64 = AtomicU64::new(0);
 static FINALIZED_ON_MAIN_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Count of `teardown_observer` finalizers queued on `_dispatch_main_q` that
+/// have not yet finished executing on OS thread 0.
+static PENDING_FINALIZERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether `_dispatch_main_q` is pumped, free of timed-out `run_queued`
+/// requests, and has no pending `teardown_observer` finalizers waiting behind
+/// thread 0.
+fn main_queue_ready_for_observer() -> bool {
+    main_queue_available() && PENDING_FINALIZERS.load(Ordering::Acquire) == 0
+}
 
 fn is_current_generation(generation: u64) -> bool {
     CURRENT_GENERATION.load(Ordering::Acquire) == generation
@@ -276,13 +303,19 @@ fn panic_message(payload: &(dyn Any + Send)) -> &str {
 struct OverflowReporter {
     last_warn: Option<Instant>,
     suppressed: u64,
+    interval: Duration,
 }
 
 impl OverflowReporter {
     fn new() -> Self {
+        Self::with_interval(OVERFLOW_WARN_INTERVAL)
+    }
+
+    fn with_interval(interval: Duration) -> Self {
         Self {
             last_warn: None,
             suppressed: 0,
+            interval,
         }
     }
 
@@ -292,7 +325,7 @@ impl OverflowReporter {
         let total = self.suppressed.saturating_add(dropped);
         let should_warn = self
             .last_warn
-            .is_none_or(|prev| now.saturating_duration_since(prev) >= OVERFLOW_WARN_INTERVAL);
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= self.interval);
         if should_warn {
             self.last_warn = Some(now);
             self.suppressed = 0;
@@ -301,6 +334,43 @@ impl OverflowReporter {
             self.suppressed = total;
             None
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RetryWarnKey {
+    stage: &'static str,
+    error: Option<bindings::AXError>,
+}
+
+struct RetryWarnLimiter {
+    last_key: Option<RetryWarnKey>,
+    reporter: OverflowReporter,
+}
+
+impl RetryWarnLimiter {
+    fn new(interval: Duration) -> Self {
+        Self {
+            last_key: None,
+            reporter: OverflowReporter::with_interval(interval),
+        }
+    }
+
+    /// Record one retryable failure and return `Some(suppressed)` when a
+    /// `WARN` should emit (`suppressed` is the count of omitted warnings since
+    /// the last `WARN`). A change in `(stage, error)` emits immediately.
+    fn record(&mut self, key: RetryWarnKey, now: Instant) -> Option<u64> {
+        if self.last_key.is_some_and(|prev| prev != key) {
+            self.last_key = Some(key);
+            let suppressed = self.reporter.suppressed;
+            self.reporter.last_warn = Some(now);
+            self.reporter.suppressed = 0;
+            return Some(suppressed);
+        }
+        self.last_key = Some(key);
+        self.reporter
+            .record(1, now)
+            .map(|total| total.saturating_sub(1))
     }
 }
 
@@ -875,29 +945,37 @@ fn apply_id_less_destroy(pid: u32, outcome: IdLessDestroy, publish: impl Fn(Wind
     }
 }
 
+fn cached_windows_for_pid(pid: u32) -> impl Iterator<Item = (Window, Option<Bounds>)> {
+    crate::windows::cached_descriptions_for_pid(pid as i32)
+        .into_iter()
+        .filter(|w| w.layer == 0 && w.is_on_screen)
+        .map(move |w| {
+            let window = Window {
+                pid,
+                id: w.window_id.into(),
+            };
+            (window, Some(rounded(&w.bounds)))
+        })
+}
+
 fn seed_and_adopt_from_cache(
     target_desktop: &cua_driver_core::desktop_state::DesktopState,
     target: Window,
 ) {
-    let pid = target.pid as i32;
-    target_desktop.seed(
-        crate::windows::cached_descriptions_for_pid(pid)
-            .into_iter()
-            .filter(|w| w.layer == 0 && w.is_on_screen)
-            .map(|w| {
-                let window = Window {
-                    pid: target.pid,
-                    id: w.window_id.into(),
-                };
-                (window, Some(rounded(&w.bounds)))
-            }),
-    );
+    target_desktop.seed(cached_windows_for_pid(target.pid));
     if target.id != 0 {
         let cached = crate::windows::cached_window_description(target.id as u32)
             .as_ref()
             .and_then(rounded_bounds);
         target_desktop.adopt(target, cached);
     }
+}
+
+/// Merge fresh cached windows for `pid` on retry without wiping newer windows
+/// adopted during backoff, clearing muted menus, or re-adopting a stale initial
+/// target window id that may have already closed.
+fn merge_seed_from_cache(target_desktop: &cua_driver_core::desktop_state::DesktopState, pid: u32) {
+    target_desktop.merge_seed(cached_windows_for_pid(pid));
 }
 
 fn watch_on_desktop(
@@ -939,8 +1017,8 @@ pub fn watch(target: Window) {
     watch_on_desktop(
         target_desktop,
         target,
-        main_queue_available,
-        move |_pid, ready| subscribe_with_reseed(target_desktop, target, ready),
+        main_queue_pumped,
+        move |pid, ready| subscribe_with_reseed(target_desktop, pid, ready),
     );
 }
 
@@ -991,8 +1069,11 @@ fn teardown_observer(
     //    FIFO order guarantees every prior attach block, `_XXMIGPostNotification`
     //    callout, and HIServices add/remove block has already completed before
     //    invalidation and `CFRelease` run on OS thread 0.
+    PENDING_FINALIZERS.fetch_add(1, Ordering::AcqRel);
+    let pending_guard = PendingFinalizerGuard;
     let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
     dispatch_main_uncancellable(move || {
+        let pending_guard = pending_guard;
         clear_active_observer(observer_addr);
         if let Some(source) = source {
             unsafe {
@@ -1006,6 +1087,7 @@ fn teardown_observer(
         if objc2_foundation::MainThreadMarker::new().is_some() {
             FINALIZED_ON_MAIN_COUNT.fetch_add(1, Ordering::AcqRel);
         }
+        drop(pending_guard);
         let _ = done_tx.try_send(());
     });
 
@@ -1021,6 +1103,14 @@ fn teardown_observer(
     }
 }
 
+struct PendingFinalizerGuard;
+
+impl Drop for PendingFinalizerGuard {
+    fn drop(&mut self) {
+        PENDING_FINALIZERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct OptionalRegistrations {
     deactivated: bool,
@@ -1033,6 +1123,58 @@ struct OptionalRegistrations {
     moved: bool,
     resized: bool,
     focused_element: bool,
+}
+
+impl OptionalRegistrations {
+    fn record(&mut self, name: &str) {
+        match name {
+            "AXApplicationDeactivated" => self.deactivated = true,
+            "AXSheetCreated" => self.sheet_created = true,
+            "AXWindowMiniaturized" => self.miniaturized = true,
+            "AXWindowDeminiaturized" => self.deminiaturized = true,
+            "AXMainWindowChanged" => self.main_window = true,
+            "AXMenuOpened" => self.menu_opened = true,
+            "AXMenuClosed" => self.menu_closed = true,
+            "AXMoved" => self.moved = true,
+            "AXResized" => self.resized = true,
+            "AXFocusedUIElementChanged" => self.focused_element = true,
+            _ => {}
+        }
+    }
+}
+
+fn should_abort_optional_notifications(status: bindings::AXError) -> bool {
+    matches!(
+        status,
+        bindings::kAXErrorCannotComplete
+            | bindings::kAXErrorAPIDisabled
+            | bindings::kAXErrorInvalidUIElement
+    )
+}
+
+/// Register optional notifications in order until all complete, the caller's
+/// `Ready` generation is superseded, or a timeout/fatal AX error occurs.
+/// Returns `Some((name, status))` if stopped early by an AX error.
+fn register_optional_notifications(
+    names: &[&'static str],
+    registered: &mut Vec<&'static str>,
+    flags: &mut OptionalRegistrations,
+    mut is_current: impl FnMut() -> bool,
+    mut add_notification: impl FnMut(&'static str) -> bindings::AXError,
+) -> Option<(&'static str, bindings::AXError)> {
+    for &name in names {
+        if !is_current() {
+            return None;
+        }
+        let status = add_notification(name);
+        if status == bindings::kAXErrorSuccess {
+            registered.push(name);
+            flags.record(name);
+        } else if should_abort_optional_notifications(status) {
+            return Some((name, status));
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -1054,8 +1196,49 @@ fn retry_backoff_delay(attempt: u32, backoff: RetryBackoff) -> Duration {
         .min(backoff.max)
 }
 
-fn is_pid_alive(pid: u32) -> bool {
-    i32::try_from(pid).is_ok_and(|pid| crate::apps::process_exists(pid).is_ok())
+fn retry_stage_timeout_ms(stage: &str) -> Option<u64> {
+    match stage {
+        "attach" => Some(MAIN_QUEUE_ATTACH_TIMEOUT.as_millis() as u64),
+        "add_notification" => Some((AX_SUBSCRIBE_TIMEOUT_SECONDS * 1000.0) as u64),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProcessIdentityProbe {
+    Live(ProcessStartStamp),
+    PermissionDenied,
+    DeadOrZombie,
+}
+
+fn probe_process_identity(pid: u32) -> ProcessIdentityProbe {
+    let Some(pid) = i32::try_from(pid).ok().filter(|&p| p > 0) else {
+        return ProcessIdentityProbe::DeadOrZombie;
+    };
+    if let Some(stamp) = live_process_start_stamp(pid) {
+        return ProcessIdentityProbe::Live(stamp);
+    }
+    // Distinguish a cross-user process (`EPERM`) from an exited (`ESRCH`) or
+    // un-reaped zombie (`kill == 0` while `PROC_PIDTBSDINFO` rejected it).
+    // SAFETY: signal 0 does not deliver a signal.
+    if unsafe { libc::kill(pid, 0) } != 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    {
+        ProcessIdentityProbe::PermissionDenied
+    } else {
+        ProcessIdentityProbe::DeadOrZombie
+    }
+}
+
+/// Whether `pid` still refers to the same live, non-zombie process incarnation
+/// captured at subscription start. Returns `false` when `expected` is `None`
+/// (e.g. a cross-user `EPERM` process whose identity cannot be verified), on
+/// PID reuse, on zombies (`SZOMB`), on `ESRCH`, or on `EPERM`.
+fn is_same_live_process(pid: u32, expected: Option<ProcessStartStamp>) -> bool {
+    let Some(expected) = expected else {
+        return false;
+    };
+    i32::try_from(pid).ok().and_then(live_process_start_stamp) == Some(expected)
 }
 
 fn is_permanent_ax_error(error: bindings::AXError) -> bool {
@@ -1088,6 +1271,7 @@ enum SubscribeAttempt {
 #[allow(clippy::too_many_arguments)]
 fn attach_and_run_observer(
     pid: u32,
+    expected_identity: Option<ProcessStartStamp>,
     observer: OwnedObserver,
     app: Ax,
     registered: &[&'static str],
@@ -1099,7 +1283,7 @@ fn attach_and_run_observer(
     let Some(source) =
         (unsafe { RetainedRunLoopSource::retain(AXObserverGetRunLoopSource(observer.as_ptr())) })
     else {
-        if !is_pid_alive(pid) {
+        if !is_same_live_process(pid, expected_identity) {
             drop(ready);
             teardown_observer(None, app, observer, registered, None);
             return SubscribeAttempt::Permanent;
@@ -1171,7 +1355,7 @@ fn attach_and_run_observer(
 
     if !attached {
         let elapsed_ms = attach_started.elapsed().as_millis() as u64;
-        if !main_queue_available() || !is_pid_alive(pid) {
+        if !main_queue_pumped() || !is_same_live_process(pid, expected_identity) {
             drop(ready);
             teardown_observer(Some(source), app, observer, registered, Some(&aborted));
             return SubscribeAttempt::Permanent;
@@ -1184,6 +1368,12 @@ fn attach_and_run_observer(
             error: None,
             elapsed_ms,
         };
+    }
+
+    if expected_identity.is_some() && !is_same_live_process(pid, expected_identity) {
+        drop(ready);
+        teardown_observer(Some(source), app, observer, registered, Some(&aborted));
+        return SubscribeAttempt::Permanent;
     }
 
     let stopped = Arc::new(AtomicBool::new(false));
@@ -1215,8 +1405,25 @@ fn attach_and_run_observer(
     SubscribeAttempt::Done
 }
 
-fn subscribe_once(pid: u32, attempt: u32, ready: Ready) -> SubscribeAttempt {
-    if !main_queue_available() {
+fn subscribe_once(
+    pid: u32,
+    expected_identity: Option<ProcessStartStamp>,
+    attempt: u32,
+    ready: Ready,
+) -> SubscribeAttempt {
+    if !main_queue_pumped() {
+        return SubscribeAttempt::Permanent;
+    }
+    if !main_queue_ready_for_observer() {
+        return SubscribeAttempt::Retryable {
+            ready,
+            stage: "main_queue_stalled",
+            notification: None,
+            error: None,
+            elapsed_ms: 0,
+        };
+    }
+    if expected_identity.is_some() && !is_same_live_process(pid, expected_identity) {
         return SubscribeAttempt::Permanent;
     }
 
@@ -1225,13 +1432,13 @@ fn subscribe_once(pid: u32, attempt: u32, ready: Ready) -> SubscribeAttempt {
     let create_status = unsafe { AXObserverCreate(pid as i32, changed, &mut raw_observer) };
     if create_status != bindings::kAXErrorSuccess || raw_observer.is_null() {
         let elapsed_ms = create_started.elapsed().as_millis() as u64;
-        if !is_pid_alive(pid) {
+        if !is_same_live_process(pid, expected_identity) {
             tracing::debug!(
                 pid,
                 attempt,
                 error = create_status,
                 error_name = bindings::ax_error_name(create_status),
-                "AXObserverCreate failed after target process exited; not retrying"
+                "AXObserverCreate failed after target process exited, changed, or was inaccessible; not retrying"
             );
             return SubscribeAttempt::Permanent;
         }
@@ -1257,7 +1464,7 @@ fn subscribe_once(pid: u32, attempt: u32, ready: Ready) -> SubscribeAttempt {
 
     let Some(app) = Ax::app(pid as i32) else {
         drop(observer);
-        if !is_pid_alive(pid) {
+        if !is_same_live_process(pid, expected_identity) {
             return SubscribeAttempt::Permanent;
         }
         return SubscribeAttempt::Retryable {
@@ -1272,9 +1479,14 @@ fn subscribe_once(pid: u32, attempt: u32, ready: Ready) -> SubscribeAttempt {
     let mut flags = OptionalRegistrations::default();
     let mut registered = Vec::with_capacity(NOTIFICATIONS.len());
     let mut failed_required: Option<(&'static str, bindings::AXError, u64)> = None;
+    let mut superseded = false;
     {
         let _timeout = unsafe { ScopedMessagingTimeout::new(*app, AX_SUBSCRIBE_TIMEOUT_SECONDS) };
-        for &name in NOTIFICATIONS {
+        for &name in REQUIRED_NOTIFICATIONS {
+            if !ready.is_current() {
+                superseded = true;
+                break;
+            }
             let call_started = Instant::now();
             let status = unsafe {
                 AXObserverAddNotification(
@@ -1286,35 +1498,28 @@ fn subscribe_once(pid: u32, attempt: u32, ready: Ready) -> SubscribeAttempt {
             };
             if status == bindings::kAXErrorSuccess {
                 registered.push(name);
-                match name {
-                    "AXApplicationDeactivated" => flags.deactivated = true,
-                    "AXSheetCreated" => flags.sheet_created = true,
-                    "AXWindowMiniaturized" => flags.miniaturized = true,
-                    "AXWindowDeminiaturized" => flags.deminiaturized = true,
-                    "AXMainWindowChanged" => flags.main_window = true,
-                    "AXMenuOpened" => flags.menu_opened = true,
-                    "AXMenuClosed" => flags.menu_closed = true,
-                    "AXMoved" => flags.moved = true,
-                    "AXResized" => flags.resized = true,
-                    "AXFocusedUIElementChanged" => flags.focused_element = true,
-                    _ => {}
-                }
-            } else if REQUIRED_NOTIFICATIONS.contains(&name) {
+            } else {
                 failed_required = Some((name, status, call_started.elapsed().as_millis() as u64));
                 break;
             }
         }
     }
 
+    if superseded {
+        drop(ready);
+        teardown_observer(None, app, observer, &registered, None);
+        return SubscribeAttempt::Done;
+    }
+
     if let Some((name, status, elapsed_ms)) = failed_required {
-        if !is_pid_alive(pid) {
+        if !is_same_live_process(pid, expected_identity) {
             tracing::debug!(
                 pid,
                 attempt,
                 notification = name,
                 error = status,
                 error_name = bindings::ax_error_name(status),
-                "AXObserver required notification failed after target process exited; not retrying"
+                "AXObserver required notification failed after target process exited, changed, or was inaccessible; not retrying"
             );
             drop(ready);
             teardown_observer(None, app, observer, &registered, None);
@@ -1343,21 +1548,141 @@ fn subscribe_once(pid: u32, attempt: u32, ready: Ready) -> SubscribeAttempt {
         };
     }
 
-    attach_and_run_observer(pid, observer, app, &registered, flags, true, attempt, ready)
+    // Use a shorter timeout for optional notifications and stop early on the
+    // first timeout, fatal AX error, or superseded `Ready` generation so a
+    // post-required stall cannot block `SourcePhase::Starting` for 11 seconds.
+    // Unregistered flags remain `false` (fail-closed).
+    {
+        let _timeout =
+            unsafe { ScopedMessagingTimeout::new(*app, AX_OPTIONAL_SUBSCRIBE_TIMEOUT_SECONDS) };
+        if let Some((name, status)) = register_optional_notifications(
+            OPTIONAL_NOTIFICATIONS,
+            &mut registered,
+            &mut flags,
+            || ready.is_current(),
+            |name| unsafe {
+                AXObserverAddNotification(
+                    observer.as_ptr(),
+                    *app,
+                    CFString::new(name).as_concrete_TypeRef(),
+                    std::ptr::null_mut(),
+                )
+            },
+        ) {
+            tracing::debug!(
+                pid,
+                attempt,
+                notification = name,
+                error = status,
+                error_name = bindings::ax_error_name(status),
+                timeout_ms = (AX_OPTIONAL_SUBSCRIBE_TIMEOUT_SECONDS * 1000.0) as u64,
+                "stopping optional AXObserver notifications early"
+            );
+        }
+    }
+
+    if !ready.is_current() {
+        drop(ready);
+        teardown_observer(None, app, observer, &registered, None);
+        return SubscribeAttempt::Done;
+    }
+
+    if expected_identity.is_some() && !is_same_live_process(pid, expected_identity) {
+        drop(ready);
+        teardown_observer(None, app, observer, &registered, None);
+        return SubscribeAttempt::Permanent;
+    }
+
+    attach_and_run_observer(
+        pid,
+        expected_identity,
+        observer,
+        app,
+        &registered,
+        flags,
+        true,
+        attempt,
+        ready,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn log_retry_failure(
+    warn_limiter: &mut RetryWarnLimiter,
+    pid: u32,
+    attempt: u32,
+    stage: &'static str,
+    notification: Option<&'static str>,
+    error: Option<bindings::AXError>,
+    elapsed_ms: u64,
+    delay: Duration,
+) {
+    let error_name = error.map(bindings::ax_error_name);
+    let timeout_ms = retry_stage_timeout_ms(stage);
+    let retry_in_ms = delay.as_millis() as u64;
+    if let Some(suppressed_warnings) =
+        warn_limiter.record(RetryWarnKey { stage, error }, Instant::now())
+    {
+        tracing::warn!(
+            pid,
+            attempt,
+            stage,
+            notification = notification.unwrap_or(""),
+            error = ?error,
+            error_name = error_name.unwrap_or(""),
+            elapsed_ms,
+            timeout_ms,
+            retry_in_ms,
+            suppressed_warnings,
+            "AXObserver subscription failed; scheduling retry"
+        );
+    } else {
+        tracing::debug!(
+            pid,
+            attempt,
+            stage,
+            notification = notification.unwrap_or(""),
+            error = ?error,
+            error_name = error_name.unwrap_or(""),
+            elapsed_ms,
+            timeout_ms,
+            retry_in_ms,
+            "AXObserver subscription failed; scheduling retry (warning rate-limited)"
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_subscribe_loop(
     pid: u32,
     mut ready: Ready,
     backoff: RetryBackoff,
     mut is_alive: impl FnMut(u32) -> bool,
-    mut has_main_queue: impl FnMut() -> bool,
+    mut is_main_queue_pumped: impl FnMut() -> bool,
+    mut is_main_queue_ready: impl FnMut() -> bool,
     mut on_retry: impl FnMut(),
     mut attempt_subscribe: impl FnMut(u32, u32, Ready) -> SubscribeAttempt,
 ) {
     let mut attempt: u32 = 1;
+    let mut backoff_step: u32 = 1;
+    let mut warn_limiter = RetryWarnLimiter::new(AX_RETRY_WARN_INTERVAL);
     loop {
-        match attempt_subscribe(pid, attempt, ready) {
+        if !is_main_queue_pumped() {
+            drop(ready);
+            return;
+        }
+        let outcome = if !is_main_queue_ready() {
+            SubscribeAttempt::Retryable {
+                ready,
+                stage: "main_queue_stalled",
+                notification: None,
+                error: None,
+                elapsed_ms: 0,
+            }
+        } else {
+            attempt_subscribe(pid, attempt, ready)
+        };
+        match outcome {
             SubscribeAttempt::Done | SubscribeAttempt::Permanent => return,
             SubscribeAttempt::Retryable {
                 ready: next_ready,
@@ -1366,12 +1691,12 @@ fn run_subscribe_loop(
                 error,
                 elapsed_ms,
             } => {
-                if !has_main_queue() {
+                if !is_main_queue_pumped() {
                     tracing::debug!(
                         pid,
                         attempt,
                         stage,
-                        "AXObserver subscription failed while main queue is unavailable; not retrying"
+                        "AXObserver subscription failed while main queue is not pumped; not retrying"
                     );
                     drop(next_ready);
                     return;
@@ -1381,24 +1706,21 @@ fn run_subscribe_loop(
                         pid,
                         attempt,
                         stage,
-                        "AXObserver subscription failed after target process exited; not retrying"
+                        "AXObserver subscription failed after target process exited, changed, or was inaccessible; not retrying"
                     );
                     drop(next_ready);
                     return;
                 }
-                let delay = retry_backoff_delay(attempt, backoff);
-                let error_name = error.map(bindings::ax_error_name);
-                tracing::warn!(
+                let mut delay = retry_backoff_delay(backoff_step, backoff);
+                log_retry_failure(
+                    &mut warn_limiter,
                     pid,
                     attempt,
                     stage,
-                    notification = notification.unwrap_or(""),
-                    error = ?error,
-                    error_name = error_name.unwrap_or(""),
+                    notification,
+                    error,
                     elapsed_ms,
-                    timeout_ms = (AX_SUBSCRIBE_TIMEOUT_SECONDS * 1000.0) as u64,
-                    retry_in_ms = delay.as_millis() as u64,
-                    "AXObserver subscription failed; scheduling retry"
+                    delay,
                 );
                 let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
                 let Some(retry) = next_ready.backoff(move || {
@@ -1406,34 +1728,58 @@ fn run_subscribe_loop(
                 }) else {
                     return;
                 };
-                match stop_rx.recv_timeout(delay) {
-                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                }
-                if !has_main_queue() {
-                    tracing::debug!(
+                loop {
+                    match stop_rx.recv_timeout(delay) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                    if !is_main_queue_pumped() {
+                        tracing::debug!(
+                            pid,
+                            attempt,
+                            "stopping AXObserver retries: main queue is no longer pumped"
+                        );
+                        drop(retry);
+                        return;
+                    }
+                    if !is_alive(pid) {
+                        tracing::debug!(
+                            pid,
+                            attempt,
+                            "stopping AXObserver retries: target process exited, changed, or was inaccessible"
+                        );
+                        drop(retry);
+                        return;
+                    }
+                    if is_main_queue_ready() {
+                        break;
+                    }
+                    // Main queue is still pumped, but transiently stalled or a
+                    // prior teardown finalizer has not drained yet. Remain in
+                    // `Backoff` without creating an observer or enqueueing work
+                    // onto `_dispatch_main_q` until both drain to zero.
+                    backoff_step = backoff_step.saturating_add(1);
+                    delay = retry_backoff_delay(backoff_step, backoff);
+                    log_retry_failure(
+                        &mut warn_limiter,
                         pid,
                         attempt,
-                        "stopping AXObserver retries: main queue unavailable"
+                        "main_queue_stalled",
+                        None,
+                        None,
+                        0,
+                        delay,
                     );
-                    drop(retry);
-                    return;
-                }
-                if !is_alive(pid) {
-                    tracing::debug!(
-                        pid,
-                        attempt,
-                        "stopping AXObserver retries: target process exited"
-                    );
-                    drop(retry);
-                    return;
                 }
                 let Some(resumed_ready) = retry.begin() else {
                     return;
                 };
                 on_retry();
                 ready = resumed_ready;
-                attempt = attempt.saturating_add(1);
+                if stage != "main_queue_stalled" {
+                    attempt = attempt.saturating_add(1);
+                }
+                backoff_step = backoff_step.saturating_add(1);
             }
         }
     }
@@ -1441,21 +1787,27 @@ fn run_subscribe_loop(
 
 fn subscribe_with_reseed(
     target_desktop: &'static cua_driver_core::desktop_state::DesktopState,
-    target: Window,
+    pid: u32,
     ready: Ready,
 ) {
+    let expected_identity = match probe_process_identity(pid) {
+        ProcessIdentityProbe::Live(stamp) => Some(stamp),
+        ProcessIdentityProbe::PermissionDenied => None,
+        ProcessIdentityProbe::DeadOrZombie => return,
+    };
     run_subscribe_loop(
-        target.pid,
+        pid,
         ready,
         DEFAULT_RETRY_BACKOFF,
-        is_pid_alive,
-        main_queue_available,
+        move |pid| is_same_live_process(pid, expected_identity),
+        main_queue_pumped,
+        main_queue_ready_for_observer,
         move || {
             crate::window_change_detector::invalidate_known_windows();
             crate::input::skylight::invalidate_primed_key_windows();
-            seed_and_adopt_from_cache(target_desktop, target);
+            merge_seed_from_cache(target_desktop, pid);
         },
-        subscribe_once,
+        move |pid, attempt, ready| subscribe_once(pid, expected_identity, attempt, ready),
     );
 }
 
@@ -1463,7 +1815,7 @@ fn subscribe_with_reseed(
 /// source exclusively to `CFRunLoopGetMain()` via `_dispatch_main_q` FIFO
 /// barriers and retrying transient failures with bounded exponential backoff.
 fn subscribe(pid: u32, ready: Ready) {
-    subscribe_with_reseed(desktop(), Window { pid, id: 0 }, ready);
+    subscribe_with_reseed(desktop(), pid, ready);
 }
 
 /// Test hook for integration tests running without an Accessibility TCC grant
@@ -1476,27 +1828,38 @@ pub fn subscribe_for_test(pid: u32, ready: Ready) {
 
 /// Test hook that attaches a real `AXObserver` onto `CFRunLoopGetMain()` and
 /// parks until stopped without requiring notification registration, keeping
-/// `ACTIVE_OBSERVER.subscribed` fail-closed. Used by the stalled-main-queue
-/// teardown regression test when the test binary lacks an Accessibility grant.
+/// `ACTIVE_OBSERVER.subscribed` fail-closed. Returns `true` when an observer
+/// was handed to `attach_and_run_observer` (and therefore will finalize once
+/// on OS thread 0).
+///
+/// Note: `attach_and_run_observer` still calls `ready.up(true, ...)`, which
+/// sets `desktop().snapshot().connected = true` while
+/// `ACTIVE_OBSERVER.subscribed` remains `false`. Test callers must always drain
+/// afterward (for example via a no-op `feed` on scope `0` followed by a
+/// main-queue barrier) so `desktop()` returns to disconnected.
 #[doc(hidden)]
-pub fn attach_observer_for_test(pid: u32, ready: Ready) {
-    if !main_queue_available() {
-        return;
+pub fn attach_observer_for_test(pid: u32, ready: Ready) -> bool {
+    if !main_queue_ready_for_observer() {
+        return false;
     }
+    let Some(expected_identity) = i32::try_from(pid).ok().and_then(live_process_start_stamp) else {
+        return false;
+    };
     let mut raw_observer = std::ptr::null();
     if unsafe { AXObserverCreate(pid as i32, changed, &mut raw_observer) }
         != bindings::kAXErrorSuccess
         || raw_observer.is_null()
     {
-        return;
+        return false;
     }
     let observer = OwnedObserver(raw_observer);
     let Some(app) = Ax::app(pid as i32) else {
         drop(observer);
-        return;
+        return false;
     };
     let _ = attach_and_run_observer(
         pid,
+        Some(expected_identity),
         observer,
         app,
         &[],
@@ -1505,6 +1868,14 @@ pub fn attach_observer_for_test(pid: u32, ready: Ready) {
         1,
         ready,
     );
+    true
+}
+
+/// Test hook returning how many `AXObserver` finalizers are currently queued on
+/// `_dispatch_main_q` waiting to finish on OS thread 0.
+#[doc(hidden)]
+pub fn pending_finalizers_for_test() -> usize {
+    PENDING_FINALIZERS.load(Ordering::Acquire)
 }
 
 /// Test hook returning how many `AXObserver` finalizers completed on OS
@@ -2316,6 +2687,9 @@ mod tests {
     #[test]
     fn subscribe_timeout_backoff_and_error_classification() {
         assert_eq!(AX_SUBSCRIBE_TIMEOUT_SECONDS, 1.0);
+        assert_eq!(AX_OPTIONAL_SUBSCRIBE_TIMEOUT_SECONDS, 0.25);
+        assert_eq!(REQUIRED_NOTIFICATIONS.len(), 3);
+        assert_eq!(OPTIONAL_NOTIFICATIONS.len(), 11);
         assert_eq!(
             retry_backoff_delay(1, DEFAULT_RETRY_BACKOFF),
             Duration::from_secs(1)
@@ -2338,6 +2712,11 @@ mod tests {
         );
 
         assert!(NOTIFICATIONS.starts_with(REQUIRED_NOTIFICATIONS));
+        assert!(NOTIFICATIONS.ends_with(OPTIONAL_NOTIFICATIONS));
+        assert_eq!(
+            REQUIRED_NOTIFICATIONS.len() + OPTIONAL_NOTIFICATIONS.len(),
+            NOTIFICATIONS.len()
+        );
         let unique: HashSet<&str> = NOTIFICATIONS.iter().copied().collect();
         assert_eq!(unique.len(), 14);
         assert_eq!(NOTIFICATIONS.len(), 14);
@@ -2363,9 +2742,9 @@ mod tests {
     #[test]
     fn subscribe_loop_retries_with_backoff_and_connects() {
         let machine: &'static DesktopState = Box::leak(Box::default());
-        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let on_retry_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let active_observers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let on_retry_calls = Arc::new(AtomicUsize::new(0));
+        let active_observers = Arc::new(AtomicUsize::new(0));
         let timestamps = Arc::new(Mutex::new(Vec::<Instant>::new()));
         let (exited_tx, exited_rx) = mpsc::sync_channel::<()>(1);
 
@@ -2385,6 +2764,7 @@ mod tests {
                 ready,
                 backoff,
                 |_| true,
+                || true,
                 || true,
                 move || {
                     assert_eq!(
@@ -2448,7 +2828,7 @@ mod tests {
 
     #[test]
     fn subscribe_loop_stops_retrying_when_pid_exits() {
-        // Real exited process yields ESRCH via `is_pid_alive`.
+        // Real exited process yields ESRCH and DeadOrZombie.
         let mut child = std::process::Command::new("/usr/bin/true")
             .spawn()
             .expect("spawn /usr/bin/true");
@@ -2460,12 +2840,19 @@ mod tests {
                 .raw_os_error(),
             Some(libc::ESRCH)
         );
-        assert!(!is_pid_alive(dead_pid));
-        assert!(is_pid_alive(std::process::id()));
+        assert_eq!(
+            probe_process_identity(dead_pid),
+            ProcessIdentityProbe::DeadOrZombie
+        );
+        let own_pid = std::process::id();
+        let ProcessIdentityProbe::Live(own_stamp) = probe_process_identity(own_pid) else {
+            panic!("current process must resolve to Live identity");
+        };
+        assert!(is_same_live_process(own_pid, Some(own_stamp)));
 
         // Case 1: already dead when first attempt fails -> no backoff, no retry.
         let machine: &'static DesktopState = Box::leak(Box::default());
-        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts = Arc::new(AtomicUsize::new(0));
         let (exited_tx, exited_rx) = mpsc::sync_channel::<()>(1);
         let att = Arc::clone(&attempts);
         let started = Instant::now();
@@ -2479,6 +2866,7 @@ mod tests {
                         max: Duration::from_secs(60),
                     },
                     |_| false,
+                    || true,
                     || true,
                     || panic!("must not retry a dead pid"),
                     move |_, _, ready| {
@@ -2500,11 +2888,13 @@ mod tests {
         assert_eq!(attempts.load(Ordering::Acquire), 1);
         assert!(!machine.snapshot().connected);
 
-        // Case 2: exits during backoff sleep -> stops cleanly without a second attempt.
-        let alive = Arc::new(AtomicBool::new(true));
-        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // Case 2: exits during backoff sleep -> deterministic transition via
+        // check counter (first check enters backoff, second check after wake
+        // reports exited) so preemption cannot cause a second attempt.
+        let alive_checks = Arc::new(AtomicUsize::new(0));
+        let attempts = Arc::new(AtomicUsize::new(0));
         let (exited_tx, exited_rx) = mpsc::sync_channel::<()>(1);
-        let alive_ref = Arc::clone(&alive);
+        let checks_ref = Arc::clone(&alive_checks);
         let att = Arc::clone(&attempts);
         assert!(!machine.feed(
             "dead-later",
@@ -2515,10 +2905,11 @@ mod tests {
                     999_001,
                     ready,
                     RetryBackoff {
-                        initial: Duration::from_millis(50),
-                        max: Duration::from_millis(100),
+                        initial: Duration::from_millis(10),
+                        max: Duration::from_millis(10),
                     },
-                    move |_| alive_ref.load(Ordering::Acquire),
+                    move |_| checks_ref.fetch_add(1, Ordering::AcqRel) == 0,
+                    || true,
                     || true,
                     || panic!("must not retry after pid exits during backoff"),
                     move |_, _, ready| {
@@ -2535,8 +2926,8 @@ mod tests {
                 let _ = exited_tx.try_send(());
             },
         ));
-        alive.store(false, Ordering::Release);
         exited_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(alive_checks.load(Ordering::Acquire), 2);
         assert_eq!(attempts.load(Ordering::Acquire), 1);
         assert!(!machine.snapshot().connected);
     }
@@ -2544,7 +2935,7 @@ mod tests {
     #[test]
     fn subscribe_loop_exits_promptly_when_stopped_during_backoff_or_permanent_error() {
         let machine: &'static DesktopState = Box::leak(Box::default());
-        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts = Arc::new(AtomicUsize::new(0));
         let (exited_tx, exited_rx) = mpsc::sync_channel::<()>(1);
         let att = Arc::clone(&attempts);
         let started = Instant::now();
@@ -2561,6 +2952,7 @@ mod tests {
                         max: Duration::from_secs(60),
                     },
                     |_| true,
+                    || true,
                     || true,
                     || panic!("stopped before retry"),
                     move |_, _, ready| {
@@ -2603,6 +2995,7 @@ mod tests {
                     },
                     |_| true,
                     || true,
+                    || true,
                     || panic!("must not retry permanent failure"),
                     |_, _, _ready| SubscribeAttempt::Permanent,
                 );
@@ -2611,5 +3004,314 @@ mod tests {
         );
         perm_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(perm_started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn subscribe_loop_stays_in_backoff_while_main_queue_stalled_and_exits_when_unpumped() {
+        let machine: &'static DesktopState = Box::leak(Box::default());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let on_retry_calls = Arc::new(AtomicUsize::new(0));
+        let ready_checks = Arc::new(AtomicUsize::new(0));
+        let (exited_tx, exited_rx) = mpsc::sync_channel::<()>(1);
+
+        let att = Arc::clone(&attempts);
+        let retries = Arc::clone(&on_retry_calls);
+        let checks = Arc::clone(&ready_checks);
+        let backoff = RetryBackoff {
+            initial: Duration::from_millis(10),
+            max: Duration::from_millis(15),
+        };
+        // Main queue is pumped, but transiently stalled/finalizer-pending for
+        // the first 3 readiness checks. Must stay in Backoff without calling
+        // `attempt_subscribe` or `on_retry`, then connect once it clears.
+        assert!(!machine.feed(
+            "stalled-then-ready",
+            55_003,
+            Duration::from_secs(2),
+            move |ready| {
+                run_subscribe_loop(
+                    55_003,
+                    ready,
+                    backoff,
+                    |_| true,
+                    || true,
+                    move || checks.fetch_add(1, Ordering::AcqRel) >= 3,
+                    move || {
+                        retries.fetch_add(1, Ordering::AcqRel);
+                    },
+                    move |_, attempt, ready| {
+                        let n = att.fetch_add(1, Ordering::AcqRel) + 1;
+                        assert_eq!(attempt, 1);
+                        assert_eq!(n, 1);
+                        let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+                        if ready.up(true, move || {
+                            let _ = stop_tx.try_send(());
+                        }) {
+                            let _ = stop_rx.recv();
+                        }
+                        SubscribeAttempt::Done
+                    },
+                );
+                let _ = exited_tx.try_send(());
+            },
+        ));
+        assert!(machine
+            .until(Instant::now() + Duration::from_secs(2), |s| s
+                .connected
+                .then_some(()))
+            .is_some());
+        assert_eq!(attempts.load(Ordering::Acquire), 1);
+        assert_eq!(on_retry_calls.load(Ordering::Acquire), 1);
+        assert!(ready_checks.load(Ordering::Acquire) >= 4);
+        assert!(!machine.feed("stop", 0, Duration::from_secs(2), |_| {}));
+        exited_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // While stuck in Backoff behind a stalled/pending finalizer, flipping
+        // `is_main_queue_pumped` to `false` exits permanently without invoking
+        // `attempt_subscribe` or `on_retry`.
+        let pumped_checks = Arc::new(AtomicUsize::new(0));
+        let ready_checks = Arc::new(AtomicUsize::new(0));
+        let (exited_tx, exited_rx) = mpsc::sync_channel::<()>(1);
+        let p_checks = Arc::clone(&pumped_checks);
+        let r_checks = Arc::clone(&ready_checks);
+        assert!(!machine.feed(
+            "stalled-then-unpumped",
+            55_004,
+            Duration::from_secs(2),
+            move |ready| {
+                run_subscribe_loop(
+                    55_004,
+                    ready,
+                    backoff,
+                    |_| true,
+                    // Stay pumped through initial checks and 2 backoff ticks,
+                    // then report unpumped.
+                    move || p_checks.fetch_add(1, Ordering::AcqRel) < 4,
+                    move || {
+                        r_checks.fetch_add(1, Ordering::AcqRel);
+                        false
+                    },
+                    || panic!("must not call on_retry while main queue is stalled"),
+                    |_, _, _| panic!("must not call attempt_subscribe while main queue is stalled"),
+                );
+                let _ = exited_tx.try_send(());
+            },
+        ));
+        exited_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(ready_checks.load(Ordering::Acquire) >= 3);
+        assert!(!machine.snapshot().connected);
+    }
+
+    #[test]
+    fn process_identity_rejects_mismatch_zombie_dead_and_eperm() {
+        let own_pid = std::process::id();
+        let ProcessIdentityProbe::Live(stamp) = probe_process_identity(own_pid) else {
+            panic!("current process must be Live");
+        };
+        assert!(is_same_live_process(own_pid, Some(stamp)));
+        assert!(!is_same_live_process(
+            own_pid,
+            Some((stamp.0.wrapping_sub(1), stamp.1))
+        ));
+        assert!(!is_same_live_process(
+            own_pid,
+            Some((stamp.0, stamp.1.wrapping_add(1)))
+        ));
+        assert!(!is_same_live_process(own_pid, None));
+        assert_eq!(
+            probe_process_identity(0),
+            ProcessIdentityProbe::DeadOrZombie
+        );
+        assert_eq!(
+            probe_process_identity(u32::MAX),
+            ProcessIdentityProbe::DeadOrZombie
+        );
+
+        // Un-reaped zombie child must be rejected as DeadOrZombie before wait().
+        let mut child = std::process::Command::new("/usr/bin/true")
+            .spawn()
+            .expect("spawn /usr/bin/true");
+        let zombie_pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while probe_process_identity(zombie_pid) != ProcessIdentityProbe::DeadOrZombie {
+            assert!(
+                Instant::now() < deadline,
+                "exited child did not transition to zombie/dead in time"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Confirm the child is still un-reaped (kill(pid, 0) == 0) and rejected.
+        assert_eq!(unsafe { libc::kill(zombie_pid as i32, 0) }, 0);
+        assert!(!is_same_live_process(zombie_pid, Some(stamp)));
+        let _ = child.wait();
+        assert_eq!(
+            probe_process_identity(zombie_pid),
+            ProcessIdentityProbe::DeadOrZombie
+        );
+
+        // Cross-user PID (launchd = 1) when running unprivileged yields
+        // PermissionDenied and refuses retry identity verification.
+        if unsafe { libc::geteuid() } != 0
+            && unsafe { libc::kill(1, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        {
+            assert_eq!(
+                probe_process_identity(1),
+                ProcessIdentityProbe::PermissionDenied
+            );
+            assert!(!is_same_live_process(1, None));
+        }
+    }
+
+    #[test]
+    fn optional_notifications_abort_early_on_timeout_fatal_or_supersession() {
+        // Unsupported / not-implemented optional notifications do not stop the loop.
+        let mut registered = Vec::new();
+        let mut flags = OptionalRegistrations::default();
+        let mut visited = Vec::new();
+        let stopped = register_optional_notifications(
+            OPTIONAL_NOTIFICATIONS,
+            &mut registered,
+            &mut flags,
+            || true,
+            |name| {
+                visited.push(name);
+                match name {
+                    "AXSheetCreated" => bindings::kAXErrorNotificationUnsupported,
+                    "AXMenuOpened" => bindings::kAXErrorNotImplemented,
+                    _ => bindings::kAXErrorSuccess,
+                }
+            },
+        );
+        assert_eq!(stopped, None);
+        assert_eq!(visited.len(), OPTIONAL_NOTIFICATIONS.len());
+        assert!(!flags.sheet_created);
+        assert!(!flags.menu_opened);
+        assert!(flags.moved && flags.resized && flags.focused_element);
+
+        // Timeout or fatal error aborts immediately on the failing notification.
+        for fatal in [
+            bindings::kAXErrorCannotComplete,
+            bindings::kAXErrorAPIDisabled,
+            bindings::kAXErrorInvalidUIElement,
+        ] {
+            let mut registered = Vec::new();
+            let mut flags = OptionalRegistrations::default();
+            let mut visited = Vec::new();
+            let stopped = register_optional_notifications(
+                OPTIONAL_NOTIFICATIONS,
+                &mut registered,
+                &mut flags,
+                || true,
+                |name| {
+                    visited.push(name);
+                    if name == "AXMainWindowChanged" {
+                        fatal
+                    } else {
+                        bindings::kAXErrorSuccess
+                    }
+                },
+            );
+            assert_eq!(stopped, Some(("AXMainWindowChanged", fatal)));
+            assert_eq!(
+                visited,
+                vec!["AXFocusedUIElementChanged", "AXMainWindowChanged"]
+            );
+            assert_eq!(registered, vec!["AXFocusedUIElementChanged"]);
+            assert!(flags.focused_element);
+            assert!(!flags.main_window);
+            assert!(!flags.moved);
+            assert!(!flags.resized);
+        }
+
+        // Superseded `Ready` stops before invoking the next notification.
+        let mut registered = Vec::new();
+        let mut flags = OptionalRegistrations::default();
+        let calls = std::cell::Cell::new(0usize);
+        let stopped = register_optional_notifications(
+            OPTIONAL_NOTIFICATIONS,
+            &mut registered,
+            &mut flags,
+            || calls.get() < 2,
+            |_name| {
+                calls.set(calls.get() + 1);
+                bindings::kAXErrorSuccess
+            },
+        );
+        assert_eq!(stopped, None);
+        assert_eq!(calls.get(), 2);
+        assert_eq!(registered.len(), 2);
+        assert!(!flags.moved);
+    }
+
+    #[test]
+    fn merge_seed_from_cache_preserves_newer_adopted_window_and_skips_stale_target() {
+        let _cache_guard = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::windows::invalidate_window_description_cache();
+        let pid = 777u32;
+        let machine = DesktopState::default();
+
+        // Initial watch adopts stale window 1; during backoff window 1 is
+        // forgotten, window 2 is adopted, and a menu is muted.
+        machine.seed([(Window { pid, id: 1 }, Some((0, 0, 100, 100)))]);
+        machine.adopt(Window { pid, id: 2 }, Some((10, 10, 200, 200)));
+        machine.mute_menu(2, 3);
+        machine.forget(1);
+
+        // Fresh cache contains only newly observed window 3 (window 2 expired).
+        crate::windows::record_window_description_for_test(crate::windows::WindowDescription {
+            window_id: 3,
+            pid: pid as i32,
+            app_name: "Demo".into(),
+            title: "Fresh".into(),
+            bounds: crate::windows::WindowBounds {
+                x: 20.0,
+                y: 30.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            layer: 0,
+            is_on_screen: true,
+            alpha: 1.0,
+        });
+
+        merge_seed_from_cache(&machine, pid);
+        assert!(!machine.is_open(1), "stale initial window must not return");
+        assert!(
+            machine.is_open(2),
+            "window adopted during backoff must stay"
+        );
+        assert!(machine.is_open(3), "fresh cached window must be merged");
+        assert!(machine.unmute_menu(2, 3), "muted menu must stay preserved");
+        crate::windows::invalidate_window_description_cache();
+    }
+
+    #[test]
+    fn retry_stage_timeout_ms_and_rate_limiting() {
+        assert_eq!(retry_stage_timeout_ms("attach"), Some(500));
+        assert_eq!(retry_stage_timeout_ms("add_notification"), Some(1000));
+        assert_eq!(retry_stage_timeout_ms("create"), None);
+        assert_eq!(retry_stage_timeout_ms("app_element"), None);
+        assert_eq!(retry_stage_timeout_ms("runloop_source"), None);
+        assert_eq!(retry_stage_timeout_ms("main_queue_stalled"), None);
+
+        let mut limiter = RetryWarnLimiter::new(AX_RETRY_WARN_INTERVAL);
+        let t0 = Instant::now();
+        let k1 = RetryWarnKey {
+            stage: "add_notification",
+            error: Some(bindings::kAXErrorCannotComplete),
+        };
+        let k2 = RetryWarnKey {
+            stage: "attach",
+            error: None,
+        };
+        assert_eq!(limiter.record(k1, t0), Some(0));
+        assert_eq!(limiter.record(k1, t0 + Duration::from_secs(1)), None);
+        assert_eq!(limiter.record(k1, t0 + Duration::from_secs(3)), None);
+        assert_eq!(limiter.record(k2, t0 + Duration::from_secs(4)), Some(2));
+        assert_eq!(limiter.record(k2, t0 + Duration::from_secs(10)), None);
+        assert_eq!(limiter.record(k2, t0 + Duration::from_secs(64)), Some(1));
     }
 }

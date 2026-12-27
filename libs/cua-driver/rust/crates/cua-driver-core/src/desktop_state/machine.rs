@@ -259,8 +259,17 @@ impl DesktopState {
     }
 
     /// The feeder and native send admission share this linearization point.
+    ///
+    /// While a native source managed by [`Self::feed`] is active, `DesktopState`
+    /// owns [`Event::Connected`] and [`Event::Disconnected`] transitions so the
+    /// `Running => connected` invariant cannot be broken externally.
     pub fn publish(&self, event: Event) {
-        self.lock().apply(event);
+        let mut state = self.lock();
+        if matches!(event, Event::Connected | Event::Disconnected) && state.source != 0 {
+            return;
+        }
+        state.apply(event);
+        drop(state);
         self.notify();
     }
 
@@ -708,9 +717,9 @@ impl Drop for ObserveContextGuard {
 
 /// A source thread's report that it has subscribed.
 ///
-/// Dropping `Ready` without calling [`Self::up`] signals immediately that the
-/// source failed to start and is draining, so synchronous `feed()` waiters do
-/// not wait through the remainder of teardown.
+/// Dropping `Ready` without calling [`Self::up`] or [`Self::backoff`] signals
+/// immediately that the source failed to start and is draining, so synchronous
+/// `feed()` waiters do not wait through the remainder of teardown.
 pub struct Ready {
     desktop: &'static DesktopState,
     id: u64,
@@ -718,6 +727,14 @@ pub struct Ready {
 }
 
 impl Ready {
+    /// Whether this source generation is still the active, starting source.
+    ///
+    /// Source threads can poll this between optional setup steps to abandon
+    /// remaining work early once a caller has switched scopes or torn down the
+    /// subscription.
+    pub fn is_current(&self) -> bool {
+        self.desktop.is_source_current(self.id)
+    }
     /// Report whether every required notice is covered, and how to end the
     /// source. `false` means the source was superseded—or reported
     /// `connected == false`, which never latches `SourcePhase::Running` and
@@ -915,6 +932,14 @@ impl DesktopState {
         })
     }
 
+    fn is_source_current(&self, id: u64) -> bool {
+        let state = self.lock();
+        state.source == id
+            && state.live_source.as_ref().is_some_and(|live| {
+                live.id == id && matches!(live.phase, SourcePhase::Starting { .. })
+            })
+    }
+
     fn install_source(&self, id: u64, stop: Stop) -> bool {
         let rejected_stop = {
             let mut state = self.lock();
@@ -993,7 +1018,10 @@ impl DesktopState {
                     &mut live.phase,
                     SourcePhase::Starting {
                         started_at: Instant::now(),
-                        timed_out: false,
+                        // Keep background retries non-blocking for synchronous
+                        // `feed()`/`watch()` callers; `install_source` still
+                        // flips `connected = true` asynchronously on success.
+                        timed_out: true,
                     },
                 );
                 // Replace the reported slot so earlier callers still observe
@@ -1288,6 +1316,11 @@ impl DesktopState {
             {
                 match &mut live.phase {
                     SourcePhase::Running(_) if currently_connected => FeedAction::Return(true),
+                    // Public callers cannot break `Running => connected` because
+                    // `Ready::up(false)` abandons the source and `publish`/`notice`
+                    // ignore external `Connected`/`Disconnected` while a managed
+                    // source is active; this avoids latching if state is mutated
+                    // directly in tests.
                     SourcePhase::Running(_) => self.plan_feed_transition(
                         &mut state,
                         name,
@@ -1513,10 +1546,18 @@ impl DesktopState {
 
     /// Publish a native notice unless it repeats what is known. An open needs
     /// the window's visible bounds. A move without them is always news.
+    ///
+    /// While a native source managed by [`Self::feed`] is active, external
+    /// [`Event::Connected`] and [`Event::Disconnected`] notices are ignored so
+    /// the `Running => connected` invariant remains owned by `DesktopState`.
     pub fn notice(&self, event: Event, bounds: Option<Bounds>) {
         let mut state = self.lock();
+        if matches!(event, Event::Connected | Event::Disconnected) && state.source != 0 {
+            return;
+        }
         if state.filter.admits(event, bounds) {
             state.apply(event);
+            drop(state);
             self.notify();
         }
     }
@@ -1528,6 +1569,24 @@ impl DesktopState {
             filter.adopt(window, bounds);
         }
         self.lock().filter = filter;
+    }
+
+    /// Merge newly observed windows into the existing filter without dropping
+    /// already-adopted windows or muted menu entries. Windows already present
+    /// remain open and receive updated bounds when supplied.
+    pub fn merge_seed(&self, windows: impl IntoIterator<Item = (Window, Option<Bounds>)>) {
+        let mut state = self.lock();
+        for (window, bounds) in windows {
+            if window.id == 0 {
+                continue;
+            }
+            state.filter.adopt(window, bounds);
+            if let Some(bounds) = bounds {
+                if let Some(seen) = state.filter.windows.get_mut(&window.id) {
+                    seen.bounds = Some(bounds);
+                }
+            }
+        }
     }
 
     /// A window the caller already works with opens no more.
@@ -3153,5 +3212,316 @@ mod tests {
         assert_eq!(state.source, 0);
         assert!(!state.view.connected);
         assert!(!state.covers_scope(15));
+    }
+
+    #[test]
+    fn ready_up_false_drops_stop_outside_state_lock() {
+        struct LockCheckGuard {
+            machine: &'static DesktopState,
+            unlocked: Arc<AtomicBool>,
+            done_tx: mpsc::SyncSender<()>,
+        }
+        impl Drop for LockCheckGuard {
+            fn drop(&mut self) {
+                self.unlocked
+                    .store(self.machine.state.try_lock().is_ok(), Ordering::Release);
+                let _ = self.done_tx.try_send(());
+            }
+        }
+
+        let machine: &'static DesktopState = Box::leak(Box::default());
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+        let guard = LockCheckGuard {
+            machine,
+            unlocked: Arc::clone(&unlocked),
+            done_tx,
+        };
+        assert!(
+            !machine.feed("up-false-lock", 16, Duration::from_secs(5), move |ready| {
+                assert!(!ready.up(false, move || {
+                    let _ = &guard;
+                }));
+            })
+        );
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stop closure dropped on Ready::up(false)");
+        assert!(
+            unlocked.load(Ordering::Acquire),
+            "Ready::up(false) must drop stop closure outside state lock"
+        );
+    }
+
+    #[test]
+    fn begin_retry_keeps_earlier_waiter_disconnected_and_new_waiters_non_blocking() {
+        let machine: &'static DesktopState = Box::leak(Box::default());
+        let wait = Duration::from_secs(5);
+        let (in_backoff_tx, in_backoff_rx) = mpsc::sync_channel::<()>(1);
+        let (resume_tx, resume_rx) = mpsc::sync_channel::<()>(1);
+        let (retrying_tx, retrying_rx) = mpsc::sync_channel::<()>(1);
+        let (connect_tx, connect_rx) = mpsc::sync_channel::<()>(1);
+
+        assert!(!machine.feed("retry-nonblock", 17, wait, move |ready| {
+            let retry = ready.backoff(|| {}).expect("backoff accepted");
+            let _ = in_backoff_tx.try_send(());
+            resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let ready = retry.begin().expect("retry resumed");
+            assert!(ready.is_current());
+            let _ = retrying_tx.try_send(());
+            connect_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+            if ready.up(true, move || {
+                let _ = stop_tx.try_send(());
+            }) {
+                let _ = stop_rx.recv();
+            }
+        }));
+        in_backoff_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let (id, earlier_reported) = {
+            let state = machine.lock();
+            let live = state.live_source.as_ref().expect("live source");
+            (live.id, Arc::clone(&live.reported))
+        };
+        assert_eq!(
+            earlier_reported.load(Ordering::Acquire),
+            REPORT_DISCONNECTED
+        );
+
+        resume_tx.send(()).unwrap();
+        retrying_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Earlier waiter slot remains REPORT_DISCONNECTED even after begin_retry()
+        // replaces `live.reported` with a fresh REPORT_PENDING slot.
+        {
+            let state = machine.lock();
+            let live = state.live_source.as_ref().expect("live source");
+            assert!(!Arc::ptr_eq(&earlier_reported, &live.reported));
+            assert_eq!(live.reported.load(Ordering::Acquire), REPORT_PENDING);
+            assert!(matches!(
+                live.phase,
+                SourcePhase::Starting {
+                    timed_out: true,
+                    ..
+                }
+            ));
+        }
+        assert_eq!(
+            earlier_reported.load(Ordering::Acquire),
+            REPORT_DISCONNECTED
+        );
+        assert!(!machine.wait_for_source(id, &earlier_reported, Instant::now() + wait));
+
+        // Same-scope synchronous feed during retry must return false immediately.
+        let same_started = Instant::now();
+        assert!(!machine.feed("same-retry", 17, wait, |_| {
+            panic!("must not spawn duplicate during retry");
+        }));
+        assert!(
+            same_started.elapsed() < Duration::from_millis(500),
+            "same-scope feed blocked during retry: {:?}",
+            same_started.elapsed()
+        );
+
+        // Once the retry completes, desktop flips connected asynchronously.
+        connect_tx.send(()).unwrap();
+        assert!(machine
+            .until(Instant::now() + Duration::from_secs(2), |s| s
+                .connected
+                .then_some(()))
+            .is_some());
+        assert!(!machine.feed("stop", 0, wait, |_| {}));
+    }
+
+    #[test]
+    fn ready_is_current_reflects_supersession() {
+        let machine: &'static DesktopState = Box::leak(Box::default());
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (check_tx, check_rx) = mpsc::sync_channel::<()>(1);
+        let (was_current_tx, was_current_rx) = mpsc::sync_channel::<(bool, bool)>(1);
+
+        let _ = machine.feed("first", 18, Duration::from_millis(20), move |ready| {
+            let before = ready.is_current();
+            let _ = entered_tx.try_send(());
+            check_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let after = ready.is_current();
+            let _ = was_current_tx.try_send((before, after));
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Supersede with a new scope while the first source is still Starting.
+        assert!(!machine.feed("second", 19, Duration::ZERO, |_| {}));
+        check_tx.send(()).unwrap();
+        assert_eq!(
+            was_current_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (true, false)
+        );
+    }
+
+    #[test]
+    fn rapid_a_b_a_switch_during_backoff_keeps_single_concurrency() {
+        let machine: &'static DesktopState = Box::leak(Box::default());
+        let wait = Duration::from_secs(5);
+        let current = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let b_ran = Arc::new(AtomicBool::new(false));
+        let (a_in_backoff_tx, a_in_backoff_rx) = mpsc::sync_channel::<()>(1);
+        let (a_woke_tx, a_woke_rx) = mpsc::sync_channel::<()>(1);
+        let (a_release_tx, a_release_rx) = mpsc::sync_channel::<()>(1);
+
+        let c1 = Arc::clone(&current);
+        let m1 = Arc::clone(&max_concurrent);
+        assert!(!machine.feed("a1", 21, wait, move |ready| {
+            let active = c1.fetch_add(1, Ordering::AcqRel) + 1;
+            m1.fetch_max(active, Ordering::AcqRel);
+            let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+            let _retry = ready
+                .backoff(move || {
+                    let _ = stop_tx.try_send(());
+                })
+                .expect("backoff accepted");
+            let _ = a_in_backoff_tx.try_send(());
+            let _ = stop_rx.recv_timeout(Duration::from_secs(5));
+            let _ = a_woke_tx.try_send(());
+            let _ = a_release_rx.recv_timeout(Duration::from_secs(5));
+            c1.fetch_sub(1, Ordering::AcqRel);
+        }));
+        a_in_backoff_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+
+        let b_flag = Arc::clone(&b_ran);
+        let t_b = thread::spawn(move || {
+            machine.feed("b", 22, wait, move |_ready| {
+                b_flag.store(true, Ordering::Release);
+            })
+        });
+        a_woke_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // While A1 is stopping and B is pending, switch back to A2.
+        let c2 = Arc::clone(&current);
+        let m2 = Arc::clone(&max_concurrent);
+        let t_a2 = thread::spawn(move || {
+            machine.feed("a2", 21, wait, move |ready| {
+                let active = c2.fetch_add(1, Ordering::AcqRel) + 1;
+                m2.fetch_max(active, Ordering::AcqRel);
+                let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+                if ready.up(true, move || {
+                    let _ = stop_tx.try_send(());
+                }) {
+                    let _ = stop_rx.recv();
+                }
+                c2.fetch_sub(1, Ordering::AcqRel);
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !machine
+            .lock()
+            .pending_source
+            .as_ref()
+            .is_some_and(|p| p.scope == 21)
+        {
+            assert!(Instant::now() < deadline, "A2 must replace pending B");
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        a_release_tx.send(()).unwrap();
+        assert!(!t_b.join().unwrap());
+        assert!(t_a2.join().unwrap());
+        assert!(
+            !b_ran.load(Ordering::Acquire),
+            "superseded pending B must be collapsed without spawning"
+        );
+        assert_eq!(max_concurrent.load(Ordering::Acquire), 1);
+        assert!(machine.snapshot().connected);
+        assert!(!machine.feed("stop", 0, wait, |_| {}));
+    }
+
+    #[test]
+    fn publish_and_notice_ignore_disconnect_while_running_and_forced_disconnect_replans() {
+        let machine: &'static DesktopState = Box::leak(Box::default());
+        let wait = Duration::from_secs(5);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        // Simulate Linux/Windows no-op stop closure while parked on `release_rx`.
+        assert!(machine.feed("noop-stop", 30, wait, move |ready| {
+            if ready.up(true, || {}) {
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            }
+        }));
+        assert!(machine.snapshot().connected);
+
+        // External Connected/Disconnected via publish/notice must be ignored
+        // while a managed source is active, so a subsequent same-scope feed
+        // never triggers StopAndJoin against a no-op stop closure.
+        machine.publish(Event::Disconnected);
+        machine.notice(Event::Disconnected, None);
+        assert!(machine.snapshot().connected);
+        let started = Instant::now();
+        assert!(machine.feed("noop-stop-again", 30, wait, |_| {
+            panic!("must not respawn while Running remains connected");
+        }));
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while machine.lock().live_source.is_some() {
+            assert!(Instant::now() < deadline, "noop-stop thread must exit");
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // If internal state is ever forced disconnected while Running, feed
+        // stops and replaces the source instead of staying latched.
+        let replaced = Arc::new(AtomicBool::new(false));
+        assert!(machine.feed("stoppable", 31, wait, |ready| {
+            let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+            if ready.up(true, move || {
+                let _ = stop_tx.try_send(());
+            }) {
+                let _ = stop_rx.recv();
+            }
+        }));
+        machine.lock().view.connected = false;
+        let rep = Arc::clone(&replaced);
+        assert!(machine.feed("replacement", 31, wait, move |ready| {
+            rep.store(true, Ordering::Release);
+            let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+            if ready.up(true, move || {
+                let _ = stop_tx.try_send(());
+            }) {
+                let _ = stop_rx.recv();
+            }
+        }));
+        assert!(replaced.load(Ordering::Acquire));
+        assert!(machine.snapshot().connected);
+        assert!(!machine.feed("stop", 0, wait, |_| {}));
+    }
+
+    #[test]
+    fn merge_seed_preserves_adopted_windows_and_muted_menus_and_updates_bounds() {
+        let machine = DesktopState::default();
+        machine.adopt(Window { pid: 9, id: 100 }, Some((0, 0, 100, 100)));
+        machine.adopt(Window { pid: 9, id: 200 }, None);
+        machine.mute_menu(100, 7);
+
+        machine.merge_seed([
+            (Window { pid: 9, id: 100 }, Some((10, 20, 300, 400))),
+            (Window { pid: 9, id: 300 }, Some((5, 5, 50, 50))),
+            (Window { pid: 9, id: 0 }, None),
+        ]);
+
+        assert!(machine.is_open(100));
+        assert!(machine.is_open(200));
+        assert!(machine.is_open(300));
+        assert!(!machine.is_open(0));
+        assert!(machine.unmute_menu(100, 7));
+
+        // Updated bounds on 100 suppress an identical Configure notice.
+        let epoch = machine.snapshot().epoch;
+        machine.notice(
+            Event::Configure(Window { pid: 9, id: 100 }),
+            Some((10, 20, 300, 400)),
+        );
+        assert_eq!(machine.snapshot().epoch, epoch);
     }
 }
