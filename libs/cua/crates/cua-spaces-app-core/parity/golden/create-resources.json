@@ -1387,7 +1387,7 @@
         },
         "canContinue": true,
         "cpusText": "2 cores",
-        "disk": "20 GB (20-500) ~Uses about 1.8 GB on this Mac at first, up to 20 GB as the Space fills it. ?A VM disk cannot shrink below the image's 20 GB.",
+        "disk": "20 GB (20-500) ~Uses about 1.9 GB on this Mac at first, up to 20 GB as the Space fills it. ?A VM disk cannot shrink below the image's 20 GB.",
         "fields": [
           "os: System",
           "image: Image [ghcr.io/org/app:tag]",
@@ -1445,7 +1445,7 @@
         },
         "canContinue": true,
         "cpusText": "2 cores",
-        "disk": "20 GB (20-500) ~Uses about 1.8 GB on this Mac at first, up to 20 GB as the Space fills it. ?A VM disk cannot shrink below the image's 20 GB.",
+        "disk": "20 GB (20-500) ~Uses about 1.9 GB on this Mac at first, up to 20 GB as the Space fills it. ?A VM disk cannot shrink below the image's 20 GB.",
         "fields": [
           "cpus: CPU cores",
           "memory: Memory",
@@ -1500,7 +1500,7 @@
         },
         "canContinue": true,
         "cpusText": "2 cores",
-        "disk": "20 GB (20-500) ~Uses about 1.8 GB on this Mac at first, up to 20 GB as the Space fills it. ?A VM disk cannot shrink below the image's 20 GB.",
+        "disk": "20 GB (20-500) ~Uses about 1.9 GB on this Mac at first, up to 20 GB as the Space fills it. ?A VM disk cannot shrink below the image's 20 GB.",
         "fields": [
           "os: System",
           "image: Image [ghcr.io/org/app:tag]",
@@ -1558,7 +1558,7 @@
         },
         "canContinue": true,
         "cpusText": "2 cores",
-        "disk": "20 GB (20-500) ~Uses about 1.8 GB on this Mac at first, up to 20 GB as the Space fills it. ?A VM disk cannot shrink below the image's 20 GB.",
+        "disk": "20 GB (20-500) ~Uses about 1.9 GB on this Mac at first, up to 20 GB as the Space fills it. ?A VM disk cannot shrink below the image's 20 GB.",
         "fields": [
           "cpus: CPU cores",
           "memory: Memory",
@@ -1613,7 +1613,7 @@
         },
         "canContinue": true,
         "cpusText": "4 cores",
-        "disk": "20 GB (20-500) ~Uses about 1.8 GB on this Mac at first, up to 20 GB as the Space fills it. ?A VM disk cannot shrink below the image's 20 GB.",
+        "disk": "20 GB (20-500) ~Uses about 1.9 GB on this Mac at first, up to 20 GB as the Space fills it. ?A VM disk cannot shrink below the image's 20 GB.",
         "fields": [
           "cpus: CPU cores",
           "memory: Memory",
@@ -1668,7 +1668,7 @@
         },
         "canContinue": true,
         "cpusText": "4 cores",
-        "disk": "20 GB (20-500) ~Uses about 1.8 GB on this Mac at first, up to 20 GB as the Space fills it. ?A VM disk cannot shrink below the image's 20 GB.",
+        "disk": "20 GB (20-500) ~Uses about 1.9 GB on this Mac at first, up to 20 GB as the Space fills it. ?A VM disk cannot shrink below the image's 20 GB.",
         "fields": [
           "cpus: CPU cores",
           "memory: Memory",
@@ -1723,7 +1723,7 @@
         },
         "canContinue": true,
         "cpusText": "8 cores",
-        "disk": "20 GB (20-500) ~Uses about 1.8 GB on this Mac at first, up to 20 GB as the Space fills it. ?A VM disk cannot shrink below the image's 20 GB.",
+        "disk": "20 GB (20-500) ~Uses about 1.9 GB on this Mac at first, up to 20 GB as the Space fills it. ?A VM disk cannot shrink below the image's 20 GB.",
         "fields": [
           "cpus: CPU cores",
           "memory: Memory",
@@ -1778,7 +1778,7 @@
         },
         "canContinue": true,
         "cpusText": "8 cores",
-        "disk": "20 GB (20-500) ~Uses about 1.8 GB on this Mac at first, up to 20 GB as the Space fills it. ?A VM disk cannot shrink below the image's 20 GB.",
+        "disk": "20 GB (20-500) ~Uses about 1.9 GB on this Mac at first, up to 20 GB as the Space fills it. ?A VM disk cannot shrink below the image's 20 GB.",
         "fields": [
           "os: System",
           "image: Image [ghcr.io/org/app:tag]",
