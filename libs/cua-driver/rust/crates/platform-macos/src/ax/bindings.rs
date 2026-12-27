@@ -202,6 +202,7 @@ extern "C" {
         element: AXUIElementRef,
         timeout_in_seconds: f32,
     ) -> AXError;
+    pub fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
     pub fn AXUIElementGetTypeID() -> CFTypeID;
     pub fn AXIsProcessTrusted() -> bool;
     /// `AXIsProcessTrustedWithOptions(options)` — when called with
@@ -1452,6 +1453,17 @@ fn choose_accessibility_opt_in(
     } else {
         AccessibilityOptIn::Refused
     }
+}
+
+/// Return the owning process id encoded on an `AXUIElementRef` (local read, no IPC).
+///
+/// # Safety
+///
+/// `element` must be a valid `AXUIElementRef`.
+pub(crate) unsafe fn ax_get_pid(element: AXUIElementRef) -> Option<i32> {
+    let mut pid: i32 = 0;
+    let err = AXUIElementGetPid(element, &mut pid);
+    (err == kAXErrorSuccess && pid > 0).then_some(pid)
 }
 
 /// Get the CGWindowID of an AX window element via the private `_AXUIElementGetWindow` SPI.
