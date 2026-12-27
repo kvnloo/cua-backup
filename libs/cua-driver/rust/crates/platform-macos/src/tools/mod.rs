@@ -1320,7 +1320,7 @@ fn gate_stop_label(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn decide_bounded_background_facts(
+pub(crate) fn decide_bounded_background_facts(
     target: cua_driver_core::background_input::ExactWindowTarget,
     facts: &cua_driver_core::background_input::BackgroundTargetFacts,
     action: cua_driver_core::background_input::BackgroundAction,

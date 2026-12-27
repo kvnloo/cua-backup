@@ -56,11 +56,37 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, Once};
 use std::time::{Duration, Instant};
 
 /// Safety TTL for the cached unlocked (`false`) screen-lock flag while
-/// distributed and workspace notifications are registered. Every lock, unlock,
-/// screen-saver, session-switch, and display-sleep/wake notification
-/// invalidates the cache without synthesizing `true` so the next check confirms
+/// distributed and workspace notifications are registered. Scaled per process
+/// by [`jittered_observer_ttl`] (`±15%`) so co-located daemon processes do not
+/// expire their lock cache in lockstep. Every lock, unlock, screen-saver,
+/// session-switch, and display-sleep/wake notification invalidates the cache
+/// without synthesizing `true` so the next check confirms
 /// `CGSSessionScreenIsLocked` live; locked (`true`) results are never cached.
-const SCREEN_LOCK_CACHE_TTL: Duration = Duration::from_secs(60);
+const SCREEN_LOCK_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// Scale an observer-backed safety TTL by a deterministic per-process factor in
+/// `[0.85, 1.15]` (`±15%`) so co-located processes do not expire caches in
+/// lockstep.
+fn jittered_observer_ttl(base: Duration) -> Duration {
+    jittered_observer_ttl_for_pid(base, std::process::id())
+}
+
+fn jittered_observer_ttl_for_pid(base: Duration, pid: u32) -> Duration {
+    // SplitMix64 finalizer spreads consecutive PIDs across 85..=115%.
+    let mut z = u64::from(pid).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    let pct = 85u128 + u128::from(z % 31);
+    let nanos = base.as_nanos().saturating_mul(pct) / 100;
+    let secs = u64::try_from(nanos / 1_000_000_000).unwrap_or(u64::MAX);
+    let subsec_nanos = if secs == u64::MAX {
+        999_999_999
+    } else {
+        (nanos % 1_000_000_000) as u32
+    };
+    Duration::new(secs, subsec_nanos)
+}
 
 const DISTRIBUTED_INVALIDATION_NOTIFICATIONS: &[&str] = &[
     "com.apple.screenIsLocked",
@@ -119,6 +145,19 @@ impl ScreenLockCache {
             self.invalidate();
         }
     }
+
+    fn is_cached_unlocked<N: FnOnce() -> Instant>(&self, now: N, ttl: Duration) -> bool {
+        if !self.observer_installed {
+            return false;
+        }
+        let Some((false, fetched_at)) = self.entry else {
+            return false;
+        };
+        let age = now()
+            .checked_duration_since(fetched_at)
+            .unwrap_or(Duration::ZERO);
+        age < ttl
+    }
 }
 
 fn screen_lock_cache() -> &'static Mutex<ScreenLockCache> {
@@ -146,16 +185,8 @@ where
 {
     let (generation, should_store) = {
         let guard = lock_screen_lock_cache(cache);
-        if guard.observer_installed {
-            let current = now();
-            if let Some((false, fetched_at)) = guard.entry {
-                let age = current
-                    .checked_duration_since(fetched_at)
-                    .unwrap_or(Duration::ZERO);
-                if age < ttl {
-                    return false;
-                }
-            }
+        if guard.is_cached_unlocked(&now, ttl) {
+            return false;
         }
         (guard.generation, guard.observer_installed)
     };
@@ -314,7 +345,8 @@ fn read_screen_locked_live() -> bool {
 /// Whether the login session currently reports its screen as locked
 /// (`CGSSessionScreenIsLocked` in `CGSessionCopyCurrentDictionary`).
 ///
-/// Only unlocked (`false`) results are cached (up to [`SCREEN_LOCK_CACHE_TTL`]).
+/// Only unlocked (`false`) results are cached (up to the PID-jittered
+/// [`SCREEN_LOCK_CACHE_TTL`]).
 /// Distributed lock/unlock/screen-saver and workspace session/sleep
 /// notifications only invalidate the cache without synthesizing `true`, so
 /// `NSWorkspaceSessionDidResignActiveNotification` on multi-session hosts (Fast
@@ -336,7 +368,7 @@ pub fn screen_locked() -> bool {
     install_screen_lock_observer();
     screen_locked_cached_with(
         screen_lock_cache(),
-        SCREEN_LOCK_CACHE_TTL,
+        jittered_observer_ttl(SCREEN_LOCK_CACHE_TTL),
         Instant::now,
         read_screen_locked_live,
     )
@@ -524,6 +556,54 @@ pub(crate) fn screen_locked_fresh_bounded(timeout: Duration) -> Option<bool> {
     })
 }
 
+fn screen_locked_cached_bounded_with<N, I, F>(
+    cache: &Mutex<ScreenLockCache>,
+    ttl: Duration,
+    timeout: Duration,
+    now: N,
+    install_observer: I,
+    probe_fresh: F,
+) -> Option<bool>
+where
+    N: FnOnce() -> Instant,
+    I: FnOnce() -> bool,
+    F: FnOnce(Duration) -> Option<bool>,
+{
+    let hit = lock_screen_lock_cache(cache).is_cached_unlocked(now, ttl);
+    if hit {
+        return Some(false);
+    }
+    if timeout.is_zero() {
+        return None;
+    }
+    let _ = install_observer();
+    probe_fresh(timeout)
+}
+
+/// Deadline-bounded cached check of `CGSSessionScreenIsLocked`.
+///
+/// Fast path: when distributed and workspace invalidation observers are
+/// installed and an unlocked (`false`) observation is still within the
+/// PID-jittered [`SCREEN_LOCK_CACHE_TTL`], returns `Some(false)` immediately
+/// with zero IPCs (no `SessionGetInfo` or `CGSessionCopyCurrentDictionary`).
+///
+/// Slow path (miss, expiry, or observers not yet installed): returns `None`
+/// immediately when `timeout` is zero; otherwise ensures the invalidation
+/// observers are installed via [`install_screen_lock_observer`] and delegates
+/// to [`screen_locked_fresh_bounded`] (`SCREEN_LOCK_GATE`), which coalesces
+/// concurrent callers, bounds waiting to `timeout`, never caches `true`, and
+/// preserves the generation fence against stale `false` writeback.
+pub(crate) fn screen_locked_cached_bounded(timeout: Duration) -> Option<bool> {
+    screen_locked_cached_bounded_with(
+        screen_lock_cache(),
+        jittered_observer_ttl(SCREEN_LOCK_CACHE_TTL),
+        timeout,
+        Instant::now,
+        install_screen_lock_observer,
+        screen_locked_fresh_bounded,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,6 +614,7 @@ mod tests {
     fn screen_lock_probe_does_not_abort() {
         let _ = screen_locked();
         let _ = screen_locked_fresh();
+        let _ = screen_locked_cached_bounded(Duration::from_millis(50));
     }
 
     #[test]
@@ -1003,5 +1084,410 @@ mod tests {
             || true,
         ));
         assert!(lock_screen_lock_cache(&cache).entry.is_none());
+    }
+
+    fn run_cached_bounded_probe<N, I, F>(
+        cache: &Arc<Mutex<ScreenLockCache>>,
+        gate: &Arc<ScreenLockGate>,
+        ttl: Duration,
+        timeout: Duration,
+        now: N,
+        install_observer: I,
+        probe: F,
+    ) -> Option<bool>
+    where
+        N: Fn() -> Instant + Send + Sync + Clone + 'static,
+        I: FnOnce() -> bool,
+        F: FnOnce() -> bool + Send + 'static,
+    {
+        let now_fast = now.clone();
+        screen_locked_cached_bounded_with(
+            cache,
+            ttl,
+            timeout,
+            now_fast,
+            install_observer,
+            move |budget| {
+                let generation = lock_screen_lock_cache(cache).generation;
+                let worker_cache = Arc::clone(cache);
+                screen_locked_fresh_bounded_with(gate, true, generation, budget, move |expired| {
+                    screen_locked_fresh_recordable_with(
+                        &worker_cache,
+                        now,
+                        || !expired.load(Ordering::Acquire),
+                        probe,
+                    )
+                })
+            },
+        )
+    }
+
+    #[test]
+    fn screen_locked_cached_bounded_hits_invalidates_never_caches_true_and_blocks_stale_writeback()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        // `handle_screen_lock_invalidation` bumps the process-wide cache
+        // generation (clearing any cached unlocked entry); the stateful checks
+        // below use an isolated cache and gate so parallel tests cannot race.
+        let global_gen_before = lock_screen_lock_cache(screen_lock_cache()).generation;
+        handle_screen_lock_invalidation();
+        let global_gen_after = lock_screen_lock_cache(screen_lock_cache()).generation;
+        assert!(
+            global_gen_after.wrapping_sub(global_gen_before) >= 1,
+            "handle_screen_lock_invalidation must bump generation"
+        );
+
+        let cache = Arc::new(Mutex::new(ScreenLockCache::new()));
+        let gate = Arc::new(ScreenLockGate::new());
+        let t0 = Instant::now();
+        let clock = Arc::new(Mutex::new(t0));
+        let now = {
+            let clock = Arc::clone(&clock);
+            move || *clock.lock().unwrap()
+        };
+        let ttl = Duration::from_secs(300);
+        let probes = Arc::new(AtomicUsize::new(0));
+        let installs = Arc::new(AtomicUsize::new(0));
+
+        // Zero timeout on a cold cache fails closed without installing or probing.
+        assert_eq!(
+            run_cached_bounded_probe(
+                &cache,
+                &gate,
+                ttl,
+                Duration::ZERO,
+                now.clone(),
+                || panic!("zero-timeout miss must not install observer"),
+                || panic!("zero-timeout miss must not invoke probe"),
+            ),
+            None
+        );
+
+        // While observer_installed is false, unlocked reads do not populate cache.
+        for _ in 0..2 {
+            let probes_w = Arc::clone(&probes);
+            let installs_c = Arc::clone(&installs);
+            assert_eq!(
+                run_cached_bounded_probe(
+                    &cache,
+                    &gate,
+                    ttl,
+                    Duration::from_secs(2),
+                    now.clone(),
+                    move || {
+                        installs_c.fetch_add(1, Ordering::SeqCst);
+                        false
+                    },
+                    move || {
+                        probes_w.fetch_add(1, Ordering::SeqCst);
+                        false
+                    },
+                ),
+                Some(false)
+            );
+        }
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        assert_eq!(installs.load(Ordering::SeqCst), 2);
+        assert!(lock_screen_lock_cache(&cache).entry.is_none());
+
+        // Once observer_installed is true, first unlocked miss populates the cache.
+        lock_screen_lock_cache(&cache).mark_observer_installed();
+        {
+            let probes_w = Arc::clone(&probes);
+            let installs_c = Arc::clone(&installs);
+            assert_eq!(
+                run_cached_bounded_probe(
+                    &cache,
+                    &gate,
+                    ttl,
+                    Duration::from_secs(2),
+                    now.clone(),
+                    move || {
+                        installs_c.fetch_add(1, Ordering::SeqCst);
+                        true
+                    },
+                    move || {
+                        probes_w.fetch_add(1, Ordering::SeqCst);
+                        false
+                    },
+                ),
+                Some(false)
+            );
+        }
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
+        assert_eq!(installs.load(Ordering::SeqCst), 3);
+        assert_eq!(lock_screen_lock_cache(&cache).entry, Some((false, t0)));
+
+        // Warm hit within TTL returns Some(false) with zero observer/probe calls,
+        // even when the caller has zero remaining budget.
+        *clock.lock().unwrap() = t0 + ttl - Duration::from_secs(1);
+        assert_eq!(
+            run_cached_bounded_probe(
+                &cache,
+                &gate,
+                ttl,
+                Duration::ZERO,
+                now.clone(),
+                || panic!("warm hit must not call install_observer"),
+                || panic!("warm hit must not invoke probe"),
+            ),
+            Some(false)
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
+
+        // Invalidation clears the cached entry so the next call invokes the probe.
+        lock_screen_lock_cache(&cache).invalidate();
+        assert!(lock_screen_lock_cache(&cache).entry.is_none());
+        {
+            let probes_w = Arc::clone(&probes);
+            assert_eq!(
+                run_cached_bounded_probe(
+                    &cache,
+                    &gate,
+                    ttl,
+                    Duration::from_secs(2),
+                    now.clone(),
+                    || true,
+                    move || {
+                        probes_w.fetch_add(1, Ordering::SeqCst);
+                        false
+                    },
+                ),
+                Some(false)
+            );
+        }
+        assert_eq!(probes.load(Ordering::SeqCst), 4);
+
+        // TTL expiry triggers a fresh bounded probe.
+        let after_inval = *clock.lock().unwrap();
+        *clock.lock().unwrap() = after_inval + ttl;
+        {
+            let probes_w = Arc::clone(&probes);
+            assert_eq!(
+                run_cached_bounded_probe(
+                    &cache,
+                    &gate,
+                    ttl,
+                    Duration::from_secs(2),
+                    now.clone(),
+                    || true,
+                    move || {
+                        probes_w.fetch_add(1, Ordering::SeqCst);
+                        true
+                    },
+                ),
+                Some(true)
+            );
+        }
+        // `Some(true)` is never cached; the immediate follow-up probes live again.
+        assert_eq!(probes.load(Ordering::SeqCst), 5);
+        assert!(lock_screen_lock_cache(&cache).entry.is_none());
+
+        // Generation bump mid-flight blocks stale `false` writeback.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let cache_bg = Arc::clone(&cache);
+        let gate_bg = Arc::clone(&gate);
+        let now_bg = now.clone();
+        let probes_w = Arc::clone(&probes);
+        let handle = std::thread::spawn(move || {
+            run_cached_bounded_probe(
+                &cache_bg,
+                &gate_bg,
+                ttl,
+                Duration::from_secs(2),
+                now_bg,
+                || true,
+                move || {
+                    probes_w.fetch_add(1, Ordering::SeqCst);
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    false
+                },
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        lock_screen_lock_cache(&cache).invalidate();
+        let _ = release_tx.send(());
+        assert_eq!(handle.join().unwrap(), Some(false));
+        assert_eq!(probes.load(Ordering::SeqCst), 6);
+        assert!(
+            lock_screen_lock_cache(&cache).entry.is_none(),
+            "stale false probe after generation bump must not populate cache"
+        );
+    }
+
+    #[test]
+    fn screen_locked_cached_bounded_times_out_and_coalesces_concurrent_misses() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let cache = Arc::new(Mutex::new(ScreenLockCache::new()));
+        lock_screen_lock_cache(&cache).mark_observer_installed();
+        let gate = Arc::new(ScreenLockGate::new());
+        let t0 = Instant::now();
+        let now = move || t0;
+        let ttl = Duration::from_secs(300);
+        let spawns = Arc::new(AtomicUsize::new(0));
+
+        // 2 concurrent cold misses coalesce onto a single probe and populate cache.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let cache_a = Arc::clone(&cache);
+        let gate_a = Arc::clone(&gate);
+        let spawns_a = Arc::clone(&spawns);
+        let leader = std::thread::spawn(move || {
+            run_cached_bounded_probe(
+                &cache_a,
+                &gate_a,
+                ttl,
+                Duration::from_secs(2),
+                now,
+                || true,
+                move || {
+                    spawns_a.fetch_add(1, Ordering::SeqCst);
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    false
+                },
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let cache_b = Arc::clone(&cache);
+        let gate_b = Arc::clone(&gate);
+        let joiner = std::thread::spawn(move || {
+            run_cached_bounded_probe(
+                &cache_b,
+                &gate_b,
+                ttl,
+                Duration::from_secs(2),
+                now,
+                || true,
+                || panic!("coalesced concurrent miss must not spawn a second probe"),
+            )
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let count = gate
+                .current
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or(0, |f| f.state.lock().unwrap().waiters);
+            if count == 2 {
+                break;
+            }
+            assert!(Instant::now() < wait_deadline, "joiner did not attach");
+            std::thread::yield_now();
+        }
+        let _ = release_tx.send(());
+        assert_eq!(leader.join().unwrap(), Some(false));
+        assert_eq!(joiner.join().unwrap(), Some(false));
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            run_cached_bounded_probe(
+                &cache,
+                &gate,
+                ttl,
+                Duration::from_secs(2),
+                now,
+                || panic!("populated cache must hit without install_observer"),
+                || panic!("populated cache must hit without probe"),
+            ),
+            Some(false)
+        );
+
+        // Cold miss whose probe blocks past timeout returns None, rejects
+        // concurrent callers while stalled, and does not write back stale `false`.
+        lock_screen_lock_cache(&cache).invalidate();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let cache_bg = Arc::clone(&cache);
+        let gate_bg = Arc::clone(&gate);
+        let spawns_bg = Arc::clone(&spawns);
+        let caller = std::thread::spawn(move || {
+            run_cached_bounded_probe(
+                &cache_bg,
+                &gate_bg,
+                ttl,
+                Duration::from_millis(15),
+                now,
+                || true,
+                move || {
+                    spawns_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    let _ = done_tx.send(());
+                    false
+                },
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(caller.join().unwrap(), None);
+        assert_eq!(spawns.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            run_cached_bounded_probe(
+                &cache,
+                &gate,
+                ttl,
+                Duration::from_secs(2),
+                now,
+                || true,
+                || panic!("stalled gate must fail fast without spawning a probe"),
+            ),
+            None
+        );
+        let _ = release_tx.send(());
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while gate.is_in_flight() {
+            assert!(Instant::now() < deadline, "gate did not reopen");
+            std::thread::yield_now();
+        }
+        assert!(
+            lock_screen_lock_cache(&cache).entry.is_none(),
+            "expired probe must not populate cache with stale false"
+        );
+    }
+
+    #[test]
+    fn jittered_observer_ttl_bounds_and_spread() {
+        use std::collections::HashSet;
+
+        assert_eq!(SCREEN_LOCK_CACHE_TTL, Duration::from_secs(300));
+        let base = SCREEN_LOCK_CACHE_TTL;
+        let lo = Duration::from_secs(255);
+        let hi = Duration::from_secs(345);
+        let mut distinct = HashSet::new();
+        for pid in 1..=256 {
+            let ttl = jittered_observer_ttl_for_pid(base, pid);
+            assert!(
+                (lo..=hi).contains(&ttl),
+                "pid {pid} out of [85%, 115%] range: {ttl:?}"
+            );
+            assert_eq!(ttl, jittered_observer_ttl_for_pid(base, pid));
+            distinct.insert(ttl);
+        }
+        assert!(
+            distinct.len() >= 15,
+            "expected distinct jittered TTLs across consecutive PIDs, got {}",
+            distinct.len()
+        );
+        assert_eq!(
+            jittered_observer_ttl(base),
+            jittered_observer_ttl_for_pid(base, std::process::id())
+        );
+        assert_eq!(
+            jittered_observer_ttl_for_pid(Duration::ZERO, 42),
+            Duration::ZERO
+        );
+        assert_eq!(
+            jittered_observer_ttl_for_pid(Duration::MAX, 42),
+            Duration::MAX
+        );
     }
 }
