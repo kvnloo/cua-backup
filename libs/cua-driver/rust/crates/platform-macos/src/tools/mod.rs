@@ -1946,12 +1946,10 @@ pub(crate) struct KeyScopeHints {
 
 fn validate_on_screen_hint(
     on_screen: &mut crate::windows::OnScreenWindows,
-    connected: bool,
-    windows_epoch: u64,
-    epoch: u64,
+    snap: cua_driver_core::desktop_state::DesktopSnapshot,
 ) -> Option<&[crate::windows::WindowDescription]> {
-    if connected {
-        on_screen.clear_if_stale((windows_epoch, epoch));
+    if snap.connected {
+        on_screen.clear_if_stale_for_snapshot(snap);
         on_screen.as_deref()
     } else {
         on_screen.clear();
@@ -2019,12 +2017,7 @@ fn key_scope_with_hints(
                             .matches(pid, snap.connected, snap.epoch, focus_obs)
                             .then_some(ew)
                     });
-                let validated_on_screen = validate_on_screen_hint(
-                    &mut on_screen,
-                    snap.connected,
-                    snap.windows_epoch,
-                    snap.epoch,
-                );
+                let validated_on_screen = validate_on_screen_hint(&mut on_screen, snap);
                 crate::input::skylight::KeyScopeEntryHints {
                     focused_window,
                     focused_element_window,
@@ -4150,20 +4143,86 @@ mod element_disabled_tests {
             is_on_screen: true,
             alpha: 1.0,
         };
+        let make_snap = |connected: bool, windows_epoch: u64, epoch: u64| {
+            cua_driver_core::desktop_state::DesktopSnapshot {
+                connected,
+                windows_epoch,
+                epoch,
+                ..Default::default()
+            }
+        };
         let mut connected =
             crate::windows::OnScreenWindows::from_captured(vec![win.clone()], (3, 7));
         assert_eq!(
-            validate_on_screen_hint(&mut connected, true, 3, 7).map(<[_]>::len),
+            validate_on_screen_hint(&mut connected, make_snap(true, 3, 7)).map(<[_]>::len),
             Some(1)
         );
-        assert!(validate_on_screen_hint(&mut connected, true, 4, 7).is_none());
+        assert!(validate_on_screen_hint(&mut connected, make_snap(true, 4, 7)).is_none());
 
-        let mut disconnected = crate::windows::OnScreenWindows::from_captured(vec![win], (3, 7));
+        let mut disconnected =
+            crate::windows::OnScreenWindows::from_captured(vec![win.clone()], (3, 7));
         assert!(
-            validate_on_screen_hint(&mut disconnected, false, 3, 7).is_none(),
+            validate_on_screen_hint(&mut disconnected, make_snap(false, 3, 7)).is_none(),
             "disconnected desktop must clear and reject cached on_screen slice even with matching epochs"
         );
         assert!(disconnected.as_deref().is_none());
+
+        // Fence-seeded hints also reject drift on any of the remaining 6 fence
+        // fields even when `(connected, windows_epoch, epoch)` are unchanged.
+        let _serial = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let snap = make_snap(true, 3, 7);
+        assert!(
+            (0..50).any(|_| {
+                let mut fenced = crate::windows::OnScreenWindows::from_captured_fenced_for_test(
+                    vec![win.clone()],
+                    snap,
+                );
+                validate_on_screen_hint(&mut fenced, snap).map(<[_]>::len) == Some(1)
+            }),
+            "undisturbed fenced hint with matching snapshot must validate"
+        );
+        let bumps: &[(&str, fn())] = &[
+            ("ax_callback_epoch", crate::events::bump_ax_callback_epoch),
+            ("frontmost_gen", crate::apps::invalidate_frontmost_pid_cache),
+            (
+                "display_gen",
+                crate::capture::trigger_display_reconfiguration_for_test,
+            ),
+            ("space_gen", crate::input::skylight::invalidate_space_cache),
+            (
+                "all_generation",
+                crate::windows::invalidate_window_description_cache,
+            ),
+        ];
+        for (name, bump) in bumps {
+            let mut fenced = crate::windows::OnScreenWindows::from_captured_fenced_for_test(
+                vec![win.clone()],
+                snap,
+            );
+            bump();
+            assert!(
+                validate_on_screen_hint(&mut fenced, snap).is_none(),
+                "validate_on_screen_hint must reject fenced hint after {name} drifts"
+            );
+            assert!(fenced.as_deref().is_none());
+        }
+        let mut fenced =
+            crate::windows::OnScreenWindows::from_captured_fenced_for_test(vec![win.clone()], snap);
+        crate::windows::invalidate_window_description(7);
+        assert!(
+            validate_on_screen_hint(&mut fenced, snap).is_none(),
+            "validate_on_screen_hint must reject fenced hint after window_event_seq drifts"
+        );
+        assert!(fenced.as_deref().is_none());
+
+        let mut fenced_disconnected =
+            crate::windows::OnScreenWindows::from_captured_fenced_for_test(vec![win], snap);
+        assert!(
+            validate_on_screen_hint(&mut fenced_disconnected, make_snap(false, 3, 7)).is_none()
+        );
+        assert!(fenced_disconnected.as_deref().is_none());
     }
 
     #[tokio::test]

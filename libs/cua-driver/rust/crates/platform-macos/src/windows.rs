@@ -131,6 +131,8 @@ pub(crate) const WINDOW_DESCRIPTION_CACHE_TTL: Duration = Duration::from_secs(2)
 /// Safety TTL for the observer-fenced cross-call `OnScreenWindows` snapshot
 /// retained for strictly contiguous `list_windows` -> action pairs.
 pub(crate) const ON_SCREEN_CACHE_TTL: Duration = WINDOW_DESCRIPTION_CACHE_TTL;
+/// Safety TTL for cached WindowServer connection-id -> POSIX pid mappings.
+const CONNECTION_PID_CACHE_TTL: Duration = WINDOW_DESCRIPTION_CACHE_TTL;
 /// Upper bound on cached WindowServer connection-id -> POSIX pid mappings.
 const CONNECTION_PID_CACHE_CAPACITY: usize = WINDOW_DESCRIPTION_CACHE_CAPACITY;
 /// Safety TTL once both the display-reconfiguration callback and `NSWorkspace`
@@ -652,6 +654,7 @@ fn ensure_window_description_observers() -> bool {
     if display_ok && workspace_ok && space_ok {
         lock_window_description_cache().mark_observers_installed();
         clear_on_screen_cache();
+        clear_connection_pid_cache();
         INSTALLED.store(true, std::sync::atomic::Ordering::Release);
         return true;
     }
@@ -1085,11 +1088,17 @@ pub(crate) enum TargetedPopupCheck {
 
 const MAX_POPUP_HIT_DEPTH: usize = 16;
 
+#[derive(Clone, Copy)]
+struct CachedConnectionPid {
+    pid: i32,
+    started_at: Instant,
+}
+
 #[derive(Default)]
 struct ConnectionPidCache {
     all_generation: u64,
     clear_seq: u64,
-    entries: HashMap<u32, i32>,
+    entries: HashMap<u32, CachedConnectionPid>,
 }
 
 fn connection_pid_cache() -> &'static Mutex<ConnectionPidCache> {
@@ -1105,42 +1114,60 @@ fn clear_connection_pid_cache() {
     guard.entries.clear();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn connection_pid_cached_with(
     cid: u32,
     cache: &Mutex<ConnectionPidCache>,
     capacity: usize,
+    ttl: Duration,
     current_all_generation: impl Fn() -> u64,
+    now: impl Fn() -> Instant,
     lookup: impl FnOnce(u32) -> Option<i32>,
 ) -> Option<i32> {
     if cid == 0 {
         return None;
     }
     let gen_before = current_all_generation();
-    let clear_seq = {
+    let (clear_seq, cached) = {
         let mut guard = cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if guard.all_generation != gen_before {
             guard.entries.clear();
             guard.all_generation = gen_before;
-        } else if let Some(&pid) = guard.entries.get(&cid) {
-            return Some(pid);
         }
-        guard.clear_seq
+        (guard.clear_seq, guard.entries.get(&cid).copied())
     };
+    if let Some(entry) = cached {
+        if now()
+            .checked_duration_since(entry.started_at)
+            .is_some_and(|age| age < ttl)
+        {
+            return Some(entry.pid);
+        }
+    }
+    let started_at = now();
     let pid = lookup(cid).filter(|&p| p > 0)?;
     if current_all_generation() != gen_before {
         return None;
     }
-    if capacity > 0 {
+    if capacity > 0 && !ttl.is_zero() {
         let mut guard = cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.clear_seq == clear_seq && guard.all_generation == gen_before {
+        if guard.clear_seq == clear_seq
+            && guard.all_generation == gen_before
+            && !guard
+                .entries
+                .get(&cid)
+                .is_some_and(|existing| existing.started_at > started_at)
+        {
             if guard.entries.len() >= capacity && !guard.entries.contains_key(&cid) {
                 guard.entries.clear();
             }
-            guard.entries.insert(cid, pid);
+            guard
+                .entries
+                .insert(cid, CachedConnectionPid { pid, started_at });
         }
     }
     Some(pid)
@@ -1151,7 +1178,9 @@ fn cached_connection_pid(cid: u32) -> Option<i32> {
         cid,
         connection_pid_cache(),
         CONNECTION_PID_CACHE_CAPACITY,
+        CONNECTION_PID_CACHE_TTL,
         window_description_all_generation,
+        Instant::now,
         crate::input::skylight::connection_pid,
     )
 }
@@ -1171,6 +1200,7 @@ pub(crate) fn same_app_surface_over_targeted(
     x: f64,
     y: f64,
 ) -> TargetedPopupCheck {
+    let _ = ensure_window_description_observers();
     same_app_surface_over_targeted_with(
         pid,
         target,
@@ -1472,6 +1502,19 @@ impl OnScreenWindows {
         }
     }
 
+    /// Wrap an on-screen window list together with the current [`OnScreenFence`]
+    /// for `snap` so cross-module tests can exercise fence-seeded snapshots.
+    #[cfg(test)]
+    pub(crate) fn from_captured_fenced_for_test(
+        windows: Vec<WindowDescription>,
+        snap: cua_driver_core::desktop_state::DesktopSnapshot,
+    ) -> Self {
+        Self::from_shared_fenced(
+            std::sync::Arc::from(windows.into_boxed_slice()),
+            Arc::new(current_on_screen_fence_for_snapshot(snap)),
+        )
+    }
+
     /// Return the captured slice without querying WindowServer.
     pub(crate) fn as_deref(&self) -> Option<&[WindowDescription]> {
         self.windows.as_deref()
@@ -1494,16 +1537,45 @@ impl OnScreenWindows {
             let snap = cua_driver_core::desktop_state::desktop().snapshot();
             self.windows = Some(on_screen_descriptions_shared());
             self.captured_at = Some((snap.windows_epoch, snap.epoch));
+            self.fence = None;
         }
         self.windows.as_deref().unwrap_or(&[])
     }
 
     /// Discard the captured snapshot when either `(windows_epoch, epoch)` has
     /// changed since it was captured or when no epoch stamp was recorded.
-    pub(crate) fn clear_if_stale(&mut self, current: (u64, u64)) {
+    fn clear_if_stale(&mut self, current: (u64, u64)) {
         if self.captured_at != Some(current) {
             self.clear();
         }
+    }
+
+    fn clear_if_stale_with_fence(
+        &mut self,
+        snap: cua_driver_core::desktop_state::DesktopSnapshot,
+        fence_for_snapshot: impl FnOnce(
+            cua_driver_core::desktop_state::DesktopSnapshot,
+        ) -> OnScreenFence,
+    ) {
+        if self.windows.is_none() {
+            return;
+        }
+        self.clear_if_stale((snap.windows_epoch, snap.epoch));
+        if let Some(fence) = self.fence.as_deref() {
+            if !snap.connected || fence_for_snapshot(snap) != *fence {
+                self.clear();
+            }
+        }
+    }
+
+    /// Discard the captured snapshot when `(windows_epoch, epoch)` no longer
+    /// matches `snap`, or (when seeded from the observer-fenced cache) if
+    /// `DesktopState` is disconnected or any [`OnScreenFence`] field changed.
+    pub(crate) fn clear_if_stale_for_snapshot(
+        &mut self,
+        snap: cua_driver_core::desktop_state::DesktopSnapshot,
+    ) {
+        self.clear_if_stale_with_fence(snap, current_on_screen_fence_for_snapshot);
     }
 
     /// Discard any captured snapshot before a sleeping or mutating step.
@@ -1579,9 +1651,17 @@ impl ActionWindowSnapshot {
 
     /// Return a previously cached description for `window_id` without issuing
     /// WindowServer IPC.
+    ///
+    /// Does not fall back to a fence-seeded `on_screen` snapshot (from
+    /// `ON_SCREEN_CACHE`) so background exact-target gating keeps its
+    /// geometry-observer-backed speculative verification, post-AX re-check,
+    /// and retry-invalidation path.
     pub(crate) fn cached_window_description(&self, window_id: u32) -> Option<&WindowDescription> {
         if let Some(cached) = self.descriptions.get(&window_id) {
             return cached.as_ref();
+        }
+        if self.on_screen.fence.is_some() {
+            return None;
         }
         self.on_screen
             .as_deref()?
@@ -1590,7 +1670,7 @@ impl ActionWindowSnapshot {
     }
 
     /// Look up `window_id`, reusing any cached entry or already-captured
-    /// on-screen layer >= 0 description, otherwise calling `fetch` once.
+    /// (unfenced) on-screen layer >= 0 description, otherwise calling `fetch` once.
     #[cfg(test)]
     pub(crate) fn window_description_with(
         &mut self,
@@ -1600,17 +1680,19 @@ impl ActionWindowSnapshot {
         if let Some(cached) = self.descriptions.get(&window_id) {
             return cached.clone();
         }
-        if let Some(found) = self
-            .on_screen
-            .as_deref()
-            .and_then(|list| {
-                list.iter()
-                    .find(|w| w.window_id == window_id && w.layer >= 0)
-            })
-            .cloned()
-        {
-            self.descriptions.insert(window_id, Some(found.clone()));
-            return Some(found);
+        if self.on_screen.fence.is_none() {
+            if let Some(found) = self
+                .on_screen
+                .as_deref()
+                .and_then(|list| {
+                    list.iter()
+                        .find(|w| w.window_id == window_id && w.layer >= 0)
+                })
+                .cloned()
+            {
+                self.descriptions.insert(window_id, Some(found.clone()));
+                return Some(found);
+            }
         }
         let fetched = fetch(window_id);
         self.descriptions.insert(window_id, fetched.clone());
@@ -1653,13 +1735,7 @@ impl ActionWindowSnapshot {
             return;
         }
         let snap = cua_driver_core::desktop_state::desktop().snapshot();
-        self.on_screen
-            .clear_if_stale((snap.windows_epoch, snap.epoch));
-        if let Some(fence) = self.on_screen.fence.as_deref() {
-            if !snap.connected || current_on_screen_fence_for_snapshot(snap) != *fence {
-                self.on_screen.clear();
-            }
-        }
+        self.on_screen.clear_if_stale_for_snapshot(snap);
     }
 
     /// Seed the target application's `AXFocusedWindow` observed at `epoch`.
@@ -1898,7 +1974,7 @@ struct OnScreenFence {
     frontmost_gen: u64,
     display_gen: u64,
     space_gen: u64,
-    menu_epoch: u64,
+    ax_callback_epoch: u64,
 }
 
 #[derive(Clone)]
@@ -1906,7 +1982,6 @@ struct CachedOnScreen {
     descriptions: Arc<[WindowDescription]>,
     fence: Arc<OnScreenFence>,
     started_at: Instant,
-    fetched_at: Instant,
 }
 
 struct OnScreenCache {
@@ -1933,7 +2008,6 @@ impl OnScreenCache {
         descriptions: Arc<[WindowDescription]>,
         fence: OnScreenFence,
         started_at: Instant,
-        fetched_at: Instant,
     ) {
         if self.clear_seq != expected_clear_seq {
             return;
@@ -1949,7 +2023,6 @@ impl OnScreenCache {
             descriptions,
             fence: Arc::new(fence),
             started_at,
-            fetched_at,
         });
     }
 }
@@ -1963,11 +2036,18 @@ fn lock_on_screen_cache() -> std::sync::MutexGuard<'static, OnScreenCache> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn clear_on_screen_cache_slot(cache: &Mutex<OnScreenCache>) {
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+}
+
 /// Immediately discard any retained observer-fenced on-screen snapshot and
 /// advance its clear sequence so an in-flight scan cannot write back a stale
 /// snapshot.
 pub(crate) fn clear_on_screen_cache() {
-    lock_on_screen_cache().clear();
+    clear_on_screen_cache_slot(&ON_SCREEN_CACHE);
 }
 
 fn current_on_screen_fence_from_parts(
@@ -1983,7 +2063,7 @@ fn current_on_screen_fence_from_parts(
         frontmost_gen: crate::apps::frontmost_pid_cache_generation(),
         display_gen: crate::capture::display_reconfig_generation(),
         space_gen: crate::input::skylight::space_cache_generation(),
-        menu_epoch: crate::events::menu_epoch(),
+        ax_callback_epoch: crate::events::ax_callback_epoch(),
     }
 }
 
@@ -2011,19 +2091,57 @@ fn record_on_screen_snapshot_with(
     fence_after: impl FnOnce() -> OnScreenFence,
     descriptions: Arc<[WindowDescription]>,
     started_at: Instant,
-    fetched_at: Instant,
 ) {
     if observers_ok && fence_after() == fence_before {
         cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .store_if_unchanged(
+            .store_if_unchanged(clear_seq, descriptions, fence_before, started_at);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_on_screen_scan_with(
+    cache: &Mutex<OnScreenCache>,
+    observers_ok: bool,
+    clear_seq: u64,
+    fence_before: OnScreenFence,
+    fence_after: impl FnOnce() -> OnScreenFence,
+    cache_fence: WindowCacheFence,
+    snap: cua_driver_core::desktop_state::DesktopSnapshot,
+    started_at: Instant,
+    raw: Option<Vec<WindowDescription>>,
+) -> OnScreenSnapshot {
+    match raw {
+        Some(parsed) => {
+            let descriptions: Arc<[WindowDescription]> = Arc::from(parsed.into_boxed_slice());
+            record_on_screen_snapshot_with(
+                cache,
+                observers_ok,
                 clear_seq,
-                descriptions,
                 fence_before,
+                fence_after,
+                Arc::clone(&descriptions),
                 started_at,
-                fetched_at,
             );
+            OnScreenSnapshot {
+                descriptions,
+                cache_fence,
+                windows_epoch: snap.windows_epoch,
+                connected: snap.connected,
+                is_null: false,
+            }
+        }
+        None => {
+            clear_on_screen_cache_slot(cache);
+            OnScreenSnapshot {
+                descriptions: Arc::from([]),
+                cache_fence,
+                windows_epoch: snap.windows_epoch,
+                connected: snap.connected,
+                is_null: true,
+            }
+        }
     }
 }
 
@@ -2035,8 +2153,9 @@ fn cached_on_screen_with(
     observers_installed: impl FnOnce() -> bool,
     desktop_snapshot: impl FnOnce() -> cua_driver_core::desktop_state::DesktopSnapshot,
     primed_observer_gen: impl FnOnce(u32) -> Option<u64>,
+    geometry_observer_gen: impl FnOnce(u32) -> Option<u64>,
     fence_for_snapshot: impl FnOnce(cua_driver_core::desktop_state::DesktopSnapshot) -> OnScreenFence,
-    now: Instant,
+    now: impl FnOnce() -> Instant,
 ) -> Option<OnScreenWindows> {
     if pid == 0 {
         return None;
@@ -2051,12 +2170,15 @@ fn cached_on_screen_with(
         return None;
     }
     let snap = desktop_snapshot();
-    if !snap.connected || primed_observer_gen(pid).is_none() {
+    if !snap.connected {
         return None;
     }
-    let age = now
-        .checked_duration_since(entry.fetched_at)
-        .unwrap_or(Duration::ZERO);
+    let primed_gen = primed_observer_gen(pid)?;
+    let geometry_gen = geometry_observer_gen(pid)?;
+    if primed_gen != geometry_gen {
+        return None;
+    }
+    let age = now().checked_duration_since(entry.started_at)?;
     if age >= ttl {
         return None;
     }
@@ -2071,8 +2193,10 @@ fn cached_on_screen_with(
 
 /// Return the latest retained `OnScreenWindows` snapshot when all lifecycle
 /// observers are installed, `DesktopState` is connected, `pid` has an active
-/// primed `AXObserver`, the snapshot is younger than [`ON_SCREEN_CACHE_TTL`],
-/// and every field of [`OnScreenFence`] is unchanged since before the scan.
+/// primed and geometry-registered (`AXMoved` and `AXResized`) `AXObserver` of
+/// the same generation, the snapshot's pre-scan age is strictly less than
+/// [`ON_SCREEN_CACHE_TTL`], and every field of [`OnScreenFence`] is unchanged
+/// since before the scan.
 pub(crate) fn cached_on_screen_for_observed_pid(pid: u32) -> Option<OnScreenWindows> {
     cached_on_screen_with(
         pid,
@@ -2081,8 +2205,9 @@ pub(crate) fn cached_on_screen_for_observed_pid(pid: u32) -> Option<OnScreenWind
         ensure_window_description_observers,
         || cua_driver_core::desktop_state::desktop().snapshot(),
         crate::events::active_primed_observer_generation,
+        crate::events::active_geometry_observer_generation,
         current_on_screen_fence_for_snapshot,
-        Instant::now(),
+        Instant::now,
     )
 }
 
@@ -2109,35 +2234,17 @@ fn on_screen_descriptions_shared_inner() -> OnScreenSnapshot {
             cache_fence.window_event_seq,
         );
         let started_at = Instant::now();
-        match descriptions_raw(ON_SCREEN_EXCL_DESKTOP, Some(cache_fence)) {
-            Some(parsed) => {
-                let descriptions: Arc<[WindowDescription]> = Arc::from(parsed.into_boxed_slice());
-                record_on_screen_snapshot_with(
-                    &ON_SCREEN_CACHE,
-                    observers_ok,
-                    clear_seq,
-                    fence_before,
-                    current_on_screen_fence,
-                    Arc::clone(&descriptions),
-                    started_at,
-                    Instant::now(),
-                );
-                OnScreenSnapshot {
-                    descriptions,
-                    cache_fence,
-                    windows_epoch: snap.windows_epoch,
-                    connected: snap.connected,
-                    is_null: false,
-                }
-            }
-            None => OnScreenSnapshot {
-                descriptions: Arc::from([]),
-                cache_fence,
-                windows_epoch: snap.windows_epoch,
-                connected: snap.connected,
-                is_null: true,
-            },
-        }
+        finish_on_screen_scan_with(
+            &ON_SCREEN_CACHE,
+            observers_ok,
+            clear_seq,
+            fence_before,
+            current_on_screen_fence,
+            cache_fence,
+            snap,
+            started_at,
+            descriptions_raw(ON_SCREEN_EXCL_DESKTOP, Some(cache_fence)),
+        )
     })
 }
 
@@ -7274,18 +7381,11 @@ mod tests {
             frontmost_gen: 5,
             display_gen: 6,
             space_gen: 7,
-            menu_epoch: 8,
+            ax_callback_epoch: 8,
         };
         let t0 = Instant::now();
         let cache = Mutex::new(OnScreenCache::new());
         let window = sample_cached_desc(10, 42, 0, true);
-        cache.lock().unwrap().store_if_unchanged(
-            0,
-            Arc::from([window.clone()]),
-            base_fence,
-            t0,
-            t0,
-        );
         let snap = |connected: bool, windows_epoch: u64, epoch: u64| {
             cua_driver_core::desktop_state::DesktopSnapshot {
                 connected,
@@ -7295,7 +7395,28 @@ mod tests {
             }
         };
 
-        // Hits within TTL when all guards and fence fields match.
+        // Empty cache misses before sampling `now()`.
+        assert!(cached_on_screen_with(
+            42,
+            &cache,
+            ON_SCREEN_CACHE_TTL,
+            || true,
+            || snap(true, 3, 4),
+            |_| Some(99),
+            |_| Some(99),
+            |_| base_fence,
+            || panic!("now() must not be called when cache is empty"),
+        )
+        .is_none());
+
+        cache
+            .lock()
+            .unwrap()
+            .store_if_unchanged(0, Arc::from([window.clone()]), base_fence, t0);
+
+        // Hits within TTL when all guards and fence fields match, and samples
+        // `now()` after releasing the cache lock (entry already cloned out).
+        let mut lock_released_before_now = false;
         let hit = cached_on_screen_with(
             42,
             &cache,
@@ -7303,10 +7424,18 @@ mod tests {
             || true,
             || snap(true, 3, 4),
             |pid| (pid == 42).then_some(99),
+            |pid| (pid == 42).then_some(99),
             |_| base_fence,
-            t0 + ON_SCREEN_CACHE_TTL - Duration::from_millis(1),
+            || {
+                lock_released_before_now = cache.try_lock().is_ok();
+                t0 + ON_SCREEN_CACHE_TTL - Duration::from_millis(1)
+            },
         )
         .expect("fresh fenced snapshot must hit");
+        assert!(
+            lock_released_before_now,
+            "now() must be sampled after cloning entry and dropping ON_SCREEN_CACHE lock"
+        );
         assert_eq!(hit.as_deref().map(|w| w.len()), Some(1));
         assert_eq!(hit.as_deref().unwrap()[0].window_id, 10);
 
@@ -7369,9 +7498,9 @@ mod tests {
                 },
             ),
             (
-                "menu_epoch",
+                "ax_callback_epoch",
                 OnScreenFence {
-                    menu_epoch: base_fence.menu_epoch + 1,
+                    ax_callback_epoch: base_fence.ax_callback_epoch + 1,
                     ..base_fence
                 },
             ),
@@ -7385,15 +7514,32 @@ mod tests {
                     || true,
                     || snap(true, mutated.windows_epoch, mutated.epoch),
                     |_| Some(99),
+                    |_| Some(99),
                     |_| *mutated,
-                    t0,
+                    || t0,
                 )
                 .is_none(),
                 "changing fence field {name} must miss ON_SCREEN_CACHE"
             );
+            // `OnScreenWindows::clear_if_stale_with_fence` enforces all 8 fields too.
+            let mut fenced = hit.clone();
+            fenced.clear_if_stale_with_fence(
+                snap(true, mutated.windows_epoch, mutated.epoch),
+                |_| *mutated,
+            );
+            assert!(
+                fenced.as_deref().is_none(),
+                "changing fence field {name} must clear fenced OnScreenWindows"
+            );
         }
+        // Matching fence retains fenced OnScreenWindows; disconnect clears it.
+        let mut retained = hit.clone();
+        retained.clear_if_stale_with_fence(snap(true, 3, 4), |_| base_fence);
+        assert!(retained.as_deref().is_some());
+        retained.clear_if_stale_with_fence(snap(false, 3, 4), |_| base_fence);
+        assert!(retained.as_deref().is_none());
 
-        // Exact TTL expiry and past TTL miss.
+        // Exact TTL expiry and past TTL miss (measured from pre-scan started_at).
         for age in [
             ON_SCREEN_CACHE_TTL,
             ON_SCREEN_CACHE_TTL + Duration::from_secs(1),
@@ -7405,14 +7551,41 @@ mod tests {
                 || true,
                 || snap(true, 3, 4),
                 |_| Some(99),
+                |_| Some(99),
                 |_| base_fence,
-                t0 + age,
+                || t0 + age,
             )
             .is_none());
         }
 
+        // Negative clock delta (now < entry.started_at) strictly fails closed.
+        let future_cache = Mutex::new(OnScreenCache::new());
+        let future_started = t0 + Duration::from_millis(50);
+        future_cache.lock().unwrap().store_if_unchanged(
+            0,
+            Arc::from([window.clone()]),
+            base_fence,
+            future_started,
+        );
+        assert!(
+            cached_on_screen_with(
+                42,
+                &future_cache,
+                ON_SCREEN_CACHE_TTL,
+                || true,
+                || snap(true, 3, 4),
+                |_| Some(99),
+                |_| Some(99),
+                |_| base_fence,
+                || t0,
+            )
+            .is_none(),
+            "now < entry.started_at must fail closed"
+        );
+
         // Disconnected, missing lifecycle observers, missing primed observer,
-        // and pid == 0 all miss.
+        // missing geometry observer, mismatched observer generations, and
+        // pid == 0 all miss.
         assert!(cached_on_screen_with(
             42,
             &cache,
@@ -7420,8 +7593,9 @@ mod tests {
             || true,
             || snap(false, 3, 4),
             |_| Some(99),
+            |_| Some(99),
             |_| base_fence,
-            t0,
+            || t0,
         )
         .is_none());
         assert!(cached_on_screen_with(
@@ -7431,8 +7605,9 @@ mod tests {
             || false,
             || snap(true, 3, 4),
             |_| Some(99),
+            |_| Some(99),
             |_| base_fence,
-            t0,
+            || t0,
         )
         .is_none());
         assert!(cached_on_screen_with(
@@ -7442,10 +7617,41 @@ mod tests {
             || true,
             || snap(true, 3, 4),
             |_| None,
+            |_| Some(99),
             |_| base_fence,
-            t0,
+            || t0,
         )
         .is_none());
+        assert!(
+            cached_on_screen_with(
+                42,
+                &cache,
+                ON_SCREEN_CACHE_TTL,
+                || true,
+                || snap(true, 3, 4),
+                |_| Some(99),
+                |_| None,
+                |_| base_fence,
+                || t0,
+            )
+            .is_none(),
+            "missing geometry observer (AXMoved/AXResized) must miss"
+        );
+        assert!(
+            cached_on_screen_with(
+                42,
+                &cache,
+                ON_SCREEN_CACHE_TTL,
+                || true,
+                || snap(true, 3, 4),
+                |_| Some(99),
+                |_| Some(100),
+                |_| base_fence,
+                || t0,
+            )
+            .is_none(),
+            "mismatched primed and geometry observer generations must miss"
+        );
         assert!(cached_on_screen_with(
             0,
             &cache,
@@ -7453,22 +7659,38 @@ mod tests {
             || true,
             || snap(true, 3, 4),
             |_| Some(99),
+            |_| Some(99),
             |_| base_fence,
-            t0,
+            || panic!("pid == 0 must not sample now()"),
         )
         .is_none());
 
         // Clearing drops the entry and bumps clear_seq so stale writebacks lose.
         cache.lock().unwrap().clear();
         assert!(cache.lock().unwrap().entry.is_none());
-        cache.lock().unwrap().store_if_unchanged(
-            0,
-            Arc::from([window.clone()]),
-            base_fence,
-            t0,
-            t0,
-        );
+        cache
+            .lock()
+            .unwrap()
+            .store_if_unchanged(0, Arc::from([window.clone()]), base_fence, t0);
         assert!(cache.lock().unwrap().entry.is_none());
+
+        // Fence-seeded OnScreenWindows does not surface through
+        // ActionWindowSnapshot::cached_window_description() or
+        // window_description_with(), while still serving on_screen() consumers
+        // and returning live-seeded descriptions.
+        let mut fenced_snap = ActionWindowSnapshot::default();
+        fenced_snap.seed_on_screen(hit.clone());
+        assert_eq!(fenced_snap.on_screen().as_deref().map(<[_]>::len), Some(1));
+        assert!(fenced_snap.cached_window_description(10).is_none());
+        let mut fetched_live = false;
+        assert!(fenced_snap
+            .window_description_with(10, |_| {
+                fetched_live = true;
+                Some(sample_cached_desc(10, 42, 0, true))
+            })
+            .is_some());
+        assert!(fetched_live);
+        assert!(fenced_snap.cached_window_description(10).is_some());
 
         // Global invalidation hooks advance the live fence and clear ON_SCREEN_CACHE.
         let _serial = WINDOW_CACHE_TEST_LOCK
@@ -7476,7 +7698,7 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let f0 = current_on_screen_fence();
         let seq = lock_on_screen_cache().clear_seq;
-        lock_on_screen_cache().store_if_unchanged(seq, Arc::from([window.clone()]), f0, t0, t0);
+        lock_on_screen_cache().store_if_unchanged(seq, Arc::from([window.clone()]), f0, t0);
         assert!(lock_on_screen_cache().entry.is_some());
         invalidate_window_description_cache();
         assert!(lock_on_screen_cache().entry.is_none());
@@ -7484,7 +7706,7 @@ mod tests {
         assert_ne!(f1.all_generation, f0.all_generation);
 
         let seq = lock_on_screen_cache().clear_seq;
-        lock_on_screen_cache().store_if_unchanged(seq, Arc::from([window]), f1, t0, t0);
+        lock_on_screen_cache().store_if_unchanged(seq, Arc::from([window]), f1, t0);
         invalidate_window_description(10);
         assert!(lock_on_screen_cache().entry.is_none());
         assert_ne!(
@@ -7505,8 +7727,11 @@ mod tests {
         assert_ne!(current_on_screen_fence().space_gen, f4.space_gen);
 
         let f5 = current_on_screen_fence();
-        crate::events::bump_menu_epoch();
-        assert_ne!(current_on_screen_fence().menu_epoch, f5.menu_epoch);
+        crate::events::bump_ax_callback_epoch();
+        assert_ne!(
+            current_on_screen_fence().ax_callback_epoch,
+            f5.ax_callback_epoch
+        );
 
         // ActionWindowSnapshot::invalidate_on_screen_if_epoch_changed clears a
         // fenced snapshot when a fence field drifts (even if epochs match) or
@@ -7517,7 +7742,7 @@ mod tests {
             Arc::from([sample_cached_desc(10, 42, 0, true)]),
             Arc::new(f6),
         ));
-        crate::events::bump_menu_epoch();
+        crate::events::bump_ax_callback_epoch();
         req_snap.invalidate_on_screen_if_epoch_changed();
         assert!(req_snap.on_screen().as_deref().is_none());
     }
@@ -7531,13 +7756,7 @@ mod tests {
         let fence = current_on_screen_fence();
         let synthetic = sample_cached_desc(0x7FFF_0A01, 42, 0, true);
         let seq = lock_on_screen_cache().clear_seq;
-        lock_on_screen_cache().store_if_unchanged(
-            seq,
-            Arc::from([synthetic.clone()]),
-            fence,
-            t0,
-            t0,
-        );
+        lock_on_screen_cache().store_if_unchanged(seq, Arc::from([synthetic.clone()]), fence, t0);
 
         reset_thread_ipc_counters_for_test();
         let _ = on_screen_descriptions_shared_inner();
@@ -7564,12 +7783,11 @@ mod tests {
             || fence,
             Arc::from([synthetic.clone()]),
             t0,
-            t0,
         );
         assert!(local.lock().unwrap().entry.is_none());
 
         let drifted = OnScreenFence {
-            menu_epoch: fence.menu_epoch + 1,
+            ax_callback_epoch: fence.ax_callback_epoch + 1,
             ..fence
         };
         record_on_screen_snapshot_with(
@@ -7579,7 +7797,6 @@ mod tests {
             fence,
             || drifted,
             Arc::from([synthetic.clone()]),
-            t0,
             t0,
         );
         assert!(local.lock().unwrap().entry.is_none());
@@ -7592,7 +7809,6 @@ mod tests {
             || fence,
             Arc::from([synthetic.clone()]),
             t0,
-            t0 + Duration::from_millis(5),
         );
         assert_eq!(
             local
@@ -7614,7 +7830,6 @@ mod tests {
             || fence,
             Arc::from([newer_win]),
             newer_t,
-            newer_t,
         );
         record_on_screen_snapshot_with(
             &local,
@@ -7622,24 +7837,57 @@ mod tests {
             0,
             fence,
             || fence,
-            Arc::from([synthetic]),
+            Arc::from([synthetic.clone()]),
             t0,
-            newer_t + Duration::from_millis(5),
         );
         assert_eq!(
             local.lock().unwrap().entry.as_ref().unwrap().descriptions[0].window_id,
             0x7FFF_0A02
         );
+        // A null scan (`descriptions_raw` -> `None`) clears ON_SCREEN_CACHE and
+        // bumps clear_seq so a stale entry cannot survive a WindowServer failure.
+        let seq_before_null = local.lock().unwrap().clear_seq;
+        let null_out = finish_on_screen_scan_with(
+            &local,
+            true,
+            seq_before_null,
+            fence,
+            || panic!("null scan must not re-read fence"),
+            window_description_cache_fence(),
+            cua_driver_core::desktop_state::DesktopSnapshot {
+                connected: true,
+                windows_epoch: fence.windows_epoch,
+                epoch: fence.epoch,
+                ..Default::default()
+            },
+            newer_t,
+            None,
+        );
+        assert!(null_out.is_null);
+        assert!(null_out.descriptions.is_empty());
+        assert!(local.lock().unwrap().entry.is_none());
+        assert_ne!(local.lock().unwrap().clear_seq, seq_before_null);
+
         // A clear mid-fetch prevents writeback even if the fence matches.
+        let seq_after_null = local.lock().unwrap().clear_seq;
+        record_on_screen_snapshot_with(
+            &local,
+            true,
+            seq_after_null,
+            fence,
+            || fence,
+            Arc::from([synthetic]),
+            newer_t,
+        );
+        assert!(local.lock().unwrap().entry.is_some());
         local.lock().unwrap().clear();
         record_on_screen_snapshot_with(
             &local,
             true,
-            0,
+            seq_after_null,
             fence,
             || fence,
             Arc::from([sample_cached_desc(0x7FFF_0A03, 42, 0, true)]),
-            newer_t,
             newer_t,
         );
         assert!(local.lock().unwrap().entry.is_none());
@@ -7738,49 +7986,159 @@ mod tests {
             TargetedPopupCheck::FallbackRequired
         ));
 
-        // ConnectionPidCache caches hits, skips cid == 0, drops non-positive/None,
+        // ConnectionPidCache caches hits within TTL, skips cid == 0, drops
+        // non-positive/None, fails closed on TTL expiry and negative clock deltas,
         // enforces capacity, invalidates on all_generation, and rejects mid-lookup bumps.
+        assert_eq!(CONNECTION_PID_CACHE_TTL, Duration::from_secs(2));
         let cache = Mutex::new(ConnectionPidCache::default());
         let all_gen = std::cell::Cell::new(1u64);
+        let t0 = Instant::now();
+        let clock = std::cell::Cell::new(t0);
         assert_eq!(
             connection_pid_cached_with(
                 0,
                 &cache,
                 2,
+                CONNECTION_PID_CACHE_TTL,
                 || all_gen.get(),
+                || clock.get(),
                 |_| { panic!("cid == 0 must not call lookup") }
             ),
             None
-        );
-        assert_eq!(
-            connection_pid_cached_with(500, &cache, 2, || all_gen.get(), |_| None),
-            None
-        );
-        assert_eq!(
-            connection_pid_cached_with(500, &cache, 2, || all_gen.get(), |_| Some(0)),
-            None
-        );
-        assert_eq!(
-            connection_pid_cached_with(500, &cache, 2, || all_gen.get(), |_| Some(99)),
-            Some(99)
         );
         assert_eq!(
             connection_pid_cached_with(
                 500,
                 &cache,
                 2,
+                CONNECTION_PID_CACHE_TTL,
                 || all_gen.get(),
-                |_| { panic!("cached cid must not re-query") }
+                || clock.get(),
+                |_| None
+            ),
+            None
+        );
+        assert_eq!(
+            connection_pid_cached_with(
+                500,
+                &cache,
+                2,
+                CONNECTION_PID_CACHE_TTL,
+                || all_gen.get(),
+                || clock.get(),
+                |_| Some(0)
+            ),
+            None
+        );
+        // Slow lookup: started_at is anchored before `lookup` executes.
+        assert_eq!(
+            connection_pid_cached_with(
+                500,
+                &cache,
+                2,
+                CONNECTION_PID_CACHE_TTL,
+                || all_gen.get(),
+                || clock.get(),
+                |_| {
+                    clock.set(t0 + Duration::from_millis(1500));
+                    Some(99)
+                }
             ),
             Some(99)
         );
+        // Still fresh just before 2 s from pre-lookup started_at, with lock dropped before now().
+        clock.set(t0 + CONNECTION_PID_CACHE_TTL - Duration::from_millis(1));
+        assert_eq!(
+            connection_pid_cached_with(
+                500,
+                &cache,
+                2,
+                CONNECTION_PID_CACHE_TTL,
+                || all_gen.get(),
+                || {
+                    assert!(cache.try_lock().is_ok());
+                    clock.get()
+                },
+                |_| { panic!("cached cid must not re-query before TTL") }
+            ),
+            Some(99)
+        );
+        // Expires at exact 2 s from pre-lookup started_at (only 500 ms after lookup finished).
+        clock.set(t0 + CONNECTION_PID_CACHE_TTL);
+        let mut expired_requeried = false;
+        assert_eq!(
+            connection_pid_cached_with(
+                500,
+                &cache,
+                2,
+                CONNECTION_PID_CACHE_TTL,
+                || all_gen.get(),
+                || clock.get(),
+                |_| {
+                    expired_requeried = true;
+                    Some(199)
+                }
+            ),
+            Some(199)
+        );
+        assert!(expired_requeried);
+        // Negative clock delta (now < entry.started_at) fails closed and re-queries.
+        clock.set(t0);
+        let mut skew_requeried = false;
+        assert_eq!(
+            connection_pid_cached_with(
+                500,
+                &cache,
+                2,
+                CONNECTION_PID_CACHE_TTL,
+                || all_gen.get(),
+                || clock.get(),
+                |_| {
+                    skew_requeried = true;
+                    Some(299)
+                }
+            ),
+            Some(299)
+        );
+        assert!(skew_requeried);
+        // The older-started lookup (t0) must not overwrite the newer entry (t0 + 2s).
+        clock.set(t0 + CONNECTION_PID_CACHE_TTL);
+        assert_eq!(
+            connection_pid_cached_with(
+                500,
+                &cache,
+                2,
+                CONNECTION_PID_CACHE_TTL,
+                || all_gen.get(),
+                || clock.get(),
+                |_| panic!("newer entry must not be overwritten by older lookup")
+            ),
+            Some(199)
+        );
+
         // Capacity bound clears prior entries instead of growing unbounded.
         assert_eq!(
-            connection_pid_cached_with(501, &cache, 2, || all_gen.get(), |_| Some(100)),
+            connection_pid_cached_with(
+                501,
+                &cache,
+                2,
+                CONNECTION_PID_CACHE_TTL,
+                || all_gen.get(),
+                || clock.get(),
+                |_| Some(100)
+            ),
             Some(100)
         );
         assert_eq!(
-            connection_pid_cached_with(502, &cache, 2, || all_gen.get(), |_| Some(101)),
+            connection_pid_cached_with(
+                502,
+                &cache,
+                2,
+                CONNECTION_PID_CACHE_TTL,
+                || all_gen.get(),
+                || clock.get(),
+                |_| Some(101)
+            ),
             Some(101)
         );
         assert!(cache.lock().unwrap().entries.len() <= 2);
@@ -7791,7 +8149,9 @@ mod tests {
                 503,
                 &cache,
                 2,
+                CONNECTION_PID_CACHE_TTL,
                 || all_gen.get(),
+                || clock.get(),
                 |_| {
                     all_gen.set(2);
                     Some(102)
@@ -7805,7 +8165,9 @@ mod tests {
                 503,
                 &cache,
                 2,
+                CONNECTION_PID_CACHE_TTL,
                 || all_gen.get(),
+                || clock.get(),
                 |_| {
                     called = true;
                     Some(103)
@@ -7823,7 +8185,9 @@ mod tests {
                 503,
                 &cache,
                 2,
+                CONNECTION_PID_CACHE_TTL,
                 || all_gen.get(),
+                || clock.get(),
                 |_| {
                     called_after = true;
                     Some(104)

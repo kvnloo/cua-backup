@@ -510,6 +510,11 @@ impl super::backend::Native {
         let mut action_snapshot = crate::windows::ActionWindowSnapshot::default();
         let mut allow_cached_window = !fg && !locked_input && point.is_none();
         if allow_cached_window {
+            // Fence-seeded `on_screen` serves `on_screen()` consumers (popup,
+            // key-scope, and change-detector) without surfacing via
+            // `cached_window_description()`, so `gate_from_snapshot_with_cached_window`
+            // keeps its geometry-observer-backed speculative verification and
+            // retry-invalidation path.
             if let Some(cached) = u32::try_from(pid)
                 .ok()
                 .and_then(crate::windows::cached_on_screen_for_observed_pid)
@@ -531,6 +536,7 @@ impl super::backend::Native {
                 let mut windows = std::mem::take(action_snapshot.on_screen_mut());
                 let outcome = spawn_blocking(move || {
                     let snap_before = cua_driver_core::desktop_state::desktop().snapshot();
+                    windows.clear_if_stale_for_snapshot(snap_before);
                     let focus_obs_before = u32::try_from(pid)
                         .ok()
                         .and_then(crate::events::active_focused_element_observer_state);
@@ -1516,5 +1522,64 @@ mod tests {
             ..PressKeyTimings::default()
         };
         assert!(should_log_slow_press_key_timings(&slow));
+    }
+
+    #[test]
+    fn fenced_on_screen_seed_preserves_gate_speculative_window_path() {
+        let win = crate::windows::WindowDescription {
+            window_id: 77,
+            pid: 42,
+            app_name: "Demo".into(),
+            title: "Main".into(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            layer: 0,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+        let snap = cua_driver_core::desktop_state::DesktopSnapshot {
+            connected: true,
+            windows_epoch: 5,
+            epoch: 9,
+            ..Default::default()
+        };
+        let mut action_snapshot = crate::windows::ActionWindowSnapshot::default();
+        action_snapshot.seed_on_screen(
+            crate::windows::OnScreenWindows::from_captured_fenced_for_test(vec![win.clone()], snap),
+        );
+        // `on_screen()` consumers still see the seeded snapshot, while
+        // `cached_window_description()` stays `None` so background gating does
+        // not short-circuit its speculative observer-backed verification.
+        assert_eq!(
+            action_snapshot.on_screen().as_deref().map(<[_]>::len),
+            Some(1)
+        );
+        assert!(action_snapshot.cached_window_description(77).is_none());
+
+        // An unfenced intra-request capture still satisfies cached lookups.
+        let mut unfenced_snapshot = crate::windows::ActionWindowSnapshot::default();
+        unfenced_snapshot.seed_on_screen(crate::windows::OnScreenWindows::from_captured(
+            vec![win.clone()],
+            (5, 9),
+        ));
+        assert_eq!(
+            unfenced_snapshot
+                .cached_window_description(77)
+                .map(|w| w.window_id),
+            Some(77)
+        );
+
+        // Once gating seeds the verified window description explicitly, it is returned.
+        action_snapshot.seed_window_description(win);
+        assert_eq!(
+            action_snapshot
+                .cached_window_description(77)
+                .map(|w| w.window_id),
+            Some(77)
+        );
     }
 }
