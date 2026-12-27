@@ -3212,6 +3212,7 @@ mod tests {
         hidden_calls: usize,
         focused_calls: usize,
         focused: Option<u32>,
+        cancel_on_focused: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         owning_calls: usize,
         frame: Option<[f64; 4]>,
         lock_fresh: Option<bool>,
@@ -3237,6 +3238,7 @@ mod tests {
                 hidden_calls: 0,
                 focused_calls: 0,
                 focused: Some(10),
+                cancel_on_focused: None,
                 owning_calls: 0,
                 frame: Some([0.0, 0.0, 400.0, 300.0]),
                 lock_fresh: Some(false),
@@ -3333,6 +3335,9 @@ mod tests {
             _: Option<std::time::Instant>,
         ) -> Result<Option<u32>, crate::ax::responsiveness::AxIpcStop> {
             self.focused_calls += 1;
+            if let Some(cancel) = &self.cancel_on_focused {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
             Ok(self.focused)
         }
         fn owning_window_id(
@@ -3356,10 +3361,11 @@ mod tests {
         }
         fn screen_locked_if_cached(&mut self) -> Option<bool> {
             self.lock_if_cached_calls += 1;
+            let now = self.now;
             crate::session::screen_locked_if_cached_with(
                 &self.lock_cache,
                 crate::session::SCREEN_LOCK_CACHE_TTL,
-                self.now,
+                || now,
             )
         }
         fn screen_locked_fresh_bounded(&mut self, _: std::time::Duration) -> Option<bool> {
@@ -3848,6 +3854,35 @@ mod tests {
         assert_eq!(ops.lock_fresh_calls, 0);
         assert!(!out.ax.screen_locked);
         assert_eq!(out.ipc_stop, Some(AxIpcStop::Timeout));
+
+        // 8b. Post-AX cancellation (where `target.is_some()` and `cancel` flips
+        //     `true` once AX finishes) skips both the cache and live probe and
+        //     marks `lock_probe_timed_out = true` fail-closed.
+        let mut ops = FakeOps::new(seeded_at + Duration::from_secs(10));
+        ScreenLockCache::seed_for_test(&ops.lock_cache, true, Some((false, seeded_at)));
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        ops.cancel_on_focused = Some(std::sync::Arc::clone(&cancel));
+        let out = gather_ax_background_facts_with(
+            &mut ops,
+            42,
+            10,
+            false,
+            false,
+            true,
+            Some(seeded_at + Duration::from_secs(12)),
+            Some(&cancel),
+            None,
+            false,
+        );
+        assert_eq!(ops.focused_calls, 1);
+        assert!(out.ax.ax_window_present);
+        assert!(out.ax_target_exact);
+        assert!(!out.ax.app_unresponsive);
+        assert_eq!(out.ipc_stop, None);
+        assert_eq!(ops.lock_if_cached_calls, 0);
+        assert_eq!(ops.lock_fresh_calls, 0);
+        assert!(!out.ax.screen_locked);
+        assert!(out.lock_probe_timed_out);
 
         // 9. Cached `locked` entry timing out on live probe sets `lock_probe_timed_out` fail-closed.
         let mut ops = FakeOps::new(seeded_at + Duration::from_secs(10));
