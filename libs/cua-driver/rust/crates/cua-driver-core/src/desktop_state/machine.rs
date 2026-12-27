@@ -116,7 +116,9 @@ impl State {
                 && live.scope == scope
                 && matches!(
                     live.phase,
-                    SourcePhase::Starting { .. } | SourcePhase::Running(_)
+                    SourcePhase::Starting { .. }
+                        | SourcePhase::Running(_)
+                        | SourcePhase::Backoff(_)
                 )
         })
     }
@@ -544,8 +546,13 @@ enum SourcePhase {
         started_at: Instant,
         timed_out: bool,
     },
-    /// `Ready::up` installed `stop` while this source generation was current.
+    /// `Ready::up(true, stop)` installed `stop` while this source generation
+    /// was current. Never entered with `connected == false`.
     Running(Stop),
+    /// A subscription attempt failed transiently; native resources were torn
+    /// down, callers were notified disconnected, and the thread is sleeping
+    /// on `stop` until its next bounded backoff retry.
+    Backoff(Stop),
     /// `stop()` has been taken/invoked and the thread is draining to exit.
     Stopping,
 }
@@ -712,15 +719,76 @@ pub struct Ready {
 
 impl Ready {
     /// Report whether every required notice is covered, and how to end the
-    /// source. `false` means the source was superseded, so it must return.
+    /// source. `false` means the source was superseded—or reported
+    /// `connected == false`, which never latches `SourcePhase::Running` and
+    /// instead abandons the source immediately—so the caller must tear down
+    /// and return instead of parking.
     ///
     /// A setup thread that finishes after a caller's wait elapsed (or after a
     /// non-blocking `observe_target` launch) still installs itself cleanly when
     /// its generation remains current.
     pub fn up(mut self, connected: bool, stop: impl FnOnce() + Send + 'static) -> bool {
         self.reported = true;
-        self.desktop
-            .install_source(self.id, connected, Box::new(stop))
+        if !connected {
+            self.desktop.abandon_source(self.id);
+            drop(stop);
+            return false;
+        }
+        self.desktop.install_source(self.id, Box::new(stop))
+    }
+
+    /// Enter a retryable disconnected backoff phase after tearing down any
+    /// partially initialized native observer.
+    ///
+    /// Immediately reports disconnected so synchronous `feed()` waiters wake
+    /// with `false` without latching `SourcePhase::Running`. `stop` must wake
+    /// the caller's backoff wait promptly when this source is stopped or
+    /// superseded. Returns `None` if this generation is no longer current.
+    pub fn backoff(mut self, stop: impl FnOnce() + Send + 'static) -> Option<Retry> {
+        self.reported = true;
+        if self.desktop.enter_backoff(self.id, Box::new(stop)) {
+            Some(Retry {
+                desktop: self.desktop,
+                id: self.id,
+                resumed: false,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Token held by a source thread while waiting out a retryable backoff delay.
+///
+/// Dropping `Retry` without calling [`Self::begin`] abandons the source cleanly.
+pub struct Retry {
+    desktop: &'static DesktopState,
+    id: u64,
+    resumed: bool,
+}
+
+impl Retry {
+    /// Transition this source from backoff back to starting a fresh attempt.
+    /// Returns `None` if the source was stopped or superseded while waiting.
+    pub fn begin(mut self) -> Option<Ready> {
+        self.resumed = true;
+        if self.desktop.begin_retry(self.id) {
+            Some(Ready {
+                desktop: self.desktop,
+                id: self.id,
+                reported: false,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for Retry {
+    fn drop(&mut self) {
+        if !self.resumed {
+            self.desktop.abandon_source(self.id);
+        }
     }
 }
 
@@ -847,7 +915,7 @@ impl DesktopState {
         })
     }
 
-    fn install_source(&self, id: u64, connected: bool, stop: Stop) -> bool {
+    fn install_source(&self, id: u64, stop: Stop) -> bool {
         let rejected_stop = {
             let mut state = self.lock();
             let valid = state.source == id
@@ -859,15 +927,8 @@ impl DesktopState {
             } else {
                 let live = state.live_source.as_mut().expect("live_source checked");
                 live.phase = SourcePhase::Running(stop);
-                live.reported.store(
-                    if connected {
-                        REPORT_CONNECTED
-                    } else {
-                        REPORT_DISCONNECTED
-                    },
-                    Ordering::Release,
-                );
-                self.set_connected(&mut state, connected);
+                live.reported.store(REPORT_CONNECTED, Ordering::Release);
+                self.set_connected(&mut state, true);
                 None
             }
         };
@@ -879,20 +940,111 @@ impl DesktopState {
         true
     }
 
+    fn enter_backoff(&self, id: u64, stop: Stop) -> bool {
+        let (rejected_stop, notify) = {
+            let mut state = self.lock();
+            let valid = state.source == id
+                && state.live_source.as_ref().is_some_and(|live| {
+                    live.id == id && matches!(live.phase, SourcePhase::Starting { .. })
+                });
+            if !valid {
+                let mut notify = false;
+                if let Some(live) = state.live_source.as_mut().filter(|l| l.id == id) {
+                    if matches!(live.phase, SourcePhase::Starting { .. }) {
+                        live.phase = SourcePhase::Stopping;
+                        let _ = live.reported.compare_exchange(
+                            REPORT_PENDING,
+                            REPORT_DISCONNECTED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                        notify = true;
+                    }
+                }
+                (Some(stop), notify)
+            } else {
+                let live = state.live_source.as_mut().expect("live_source checked");
+                live.phase = SourcePhase::Backoff(stop);
+                live.reported.store(REPORT_DISCONNECTED, Ordering::Release);
+                self.set_connected(&mut state, false);
+                (None, true)
+            }
+        };
+        let entered = rejected_stop.is_none();
+        drop(rejected_stop);
+        if notify {
+            self.notify();
+        }
+        entered
+    }
+
+    fn begin_retry(&self, id: u64) -> bool {
+        let old_stop = {
+            let mut state = self.lock();
+            let valid = state.source == id
+                && state.live_source.as_ref().is_some_and(|live| {
+                    live.id == id && matches!(live.phase, SourcePhase::Backoff(_))
+                });
+            if !valid {
+                None
+            } else {
+                let live = state.live_source.as_mut().expect("live_source checked");
+                let prev = std::mem::replace(
+                    &mut live.phase,
+                    SourcePhase::Starting {
+                        started_at: Instant::now(),
+                        timed_out: false,
+                    },
+                );
+                // Replace the reported slot so earlier callers still observe
+                // `REPORT_DISCONNECTED` while new waiters observe this attempt.
+                live.reported = Arc::new(AtomicU8::new(REPORT_PENDING));
+                match prev {
+                    SourcePhase::Backoff(stop) => Some(stop),
+                    _ => unreachable!("backoff phase checked"),
+                }
+            }
+        };
+        let resumed = old_stop.is_some();
+        drop(old_stop);
+        if resumed {
+            self.notify();
+        }
+        resumed
+    }
+
     fn abandon_source(&self, id: u64) {
         let mut notify = false;
-        {
+        let dropped_stop = {
             let mut state = self.lock();
+            let mut dropped_stop = None;
             if let Some(live) = state.live_source.as_mut().filter(|l| l.id == id) {
-                if matches!(live.phase, SourcePhase::Starting { .. }) {
-                    live.phase = SourcePhase::Stopping;
-                    let _ = live.reported.compare_exchange(
-                        REPORT_PENDING,
-                        REPORT_DISCONNECTED,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
-                    notify = true;
+                match live.phase {
+                    SourcePhase::Starting { .. } => {
+                        live.phase = SourcePhase::Stopping;
+                        let _ = live.reported.compare_exchange(
+                            REPORT_PENDING,
+                            REPORT_DISCONNECTED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                        notify = true;
+                    }
+                    SourcePhase::Backoff(_) => {
+                        if let SourcePhase::Backoff(stop) =
+                            std::mem::replace(&mut live.phase, SourcePhase::Stopping)
+                        {
+                            dropped_stop = Some(stop);
+                        }
+                        let _ = live.reported.compare_exchange(
+                            REPORT_PENDING,
+                            REPORT_DISCONNECTED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                        notify = true;
+                    }
+                    SourcePhase::Running(_) | SourcePhase::Stopping => {}
                 }
             }
             if state.source == id {
@@ -900,7 +1052,9 @@ impl DesktopState {
                 self.set_connected(&mut state, false);
                 notify = true;
             }
-        }
+            dropped_stop
+        };
+        drop(dropped_stop);
         if notify {
             self.notify();
         }
@@ -1075,6 +1229,7 @@ impl DesktopState {
                 }
             }
             let running = state.source;
+            let currently_connected = state.view.connected;
             let now = Instant::now();
 
             // Already pending for this exact scope.
@@ -1096,7 +1251,9 @@ impl DesktopState {
                                 }
                                 *timed_out || expired
                             }
-                            SourcePhase::Running(_) | SourcePhase::Stopping => false,
+                            SourcePhase::Running(_)
+                            | SourcePhase::Backoff(_)
+                            | SourcePhase::Stopping => false,
                         },
                         None => false,
                     };
@@ -1130,7 +1287,17 @@ impl DesktopState {
                 .filter(|l| l.id == running && l.scope == scope)
             {
                 match &mut live.phase {
-                    SourcePhase::Running(_) => FeedAction::Return(state.view.connected),
+                    SourcePhase::Running(_) if currently_connected => FeedAction::Return(true),
+                    SourcePhase::Running(_) => self.plan_feed_transition(
+                        &mut state,
+                        name,
+                        scope,
+                        sync_wait,
+                        now,
+                        run.take().expect("run present"),
+                        &mut dropped_pending,
+                    ),
+                    SourcePhase::Backoff(_) => FeedAction::Return(false),
                     SourcePhase::Starting {
                         started_at,
                         timed_out,
@@ -1268,14 +1435,16 @@ impl DesktopState {
                 let old_id = live.id;
                 *dropped_pending = state.pending_source.replace(pending);
                 match std::mem::replace(&mut live.phase, SourcePhase::Stopping) {
-                    SourcePhase::Running(stop) => FeedAction::StopAndJoin {
-                        old_id,
-                        stop,
-                        thread: live.thread.take(),
-                        new_id: id,
-                        reported,
-                        wait: sync_wait,
-                    },
+                    SourcePhase::Running(stop) | SourcePhase::Backoff(stop) => {
+                        FeedAction::StopAndJoin {
+                            old_id,
+                            stop,
+                            thread: live.thread.take(),
+                            new_id: id,
+                            reported,
+                            wait: sync_wait,
+                        }
+                    }
                     SourcePhase::Starting {
                         started_at,
                         mut timed_out,
@@ -2764,5 +2933,225 @@ mod tests {
         machine.adopt_with(Window { pid: b, id: 4 }, || None);
         assert_eq!(machine.open_windows_for_pid(a).ids, [1]);
         assert_eq!(machine.open_windows_for_pid(b).ids, [2, 3, 4]);
+    }
+    #[test]
+    fn ready_up_false_never_latches_running_and_allows_retry() {
+        let machine: &'static DesktopState = Box::leak(Box::default());
+        let wait = Duration::from_secs(5);
+        let accepted = Arc::new(AtomicBool::new(true));
+        let stop_called = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+
+        let acc = Arc::clone(&accepted);
+        let sc = Arc::clone(&stop_called);
+        let connected = machine.feed("unsubscribed", 11, wait, move |ready| {
+            let ok = ready.up(false, move || {
+                sc.store(true, Ordering::Release);
+            });
+            acc.store(ok, Ordering::Release);
+            let _ = done_tx.try_send(());
+        });
+        assert!(!connected);
+        assert!(!accepted.load(Ordering::Acquire));
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!stop_called.load(Ordering::Acquire));
+        assert!(!machine.snapshot().connected);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while machine.lock().live_source.is_some() {
+            assert!(Instant::now() < deadline, "abandoned source must exit");
+            thread::sleep(Duration::from_millis(2));
+        }
+        {
+            let state = machine.lock();
+            assert_eq!(state.source, 0);
+            assert!(!state.covers_scope(11));
+        }
+
+        // Subsequent watch for the same scope retries immediately and connects.
+        assert!(machine.feed("recover", 11, wait, |ready| {
+            let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+            if ready.up(true, move || {
+                let _ = stop_tx.try_send(());
+            }) {
+                let _ = stop_rx.recv();
+            }
+        }));
+        assert!(machine.snapshot().connected);
+        assert!(!machine.feed("stop", 0, wait, |_| {}));
+    }
+
+    #[test]
+    fn backoff_does_not_latch_running_and_retries_to_connected() {
+        let machine: &'static DesktopState = Box::leak(Box::default());
+        let wait = Duration::from_secs(5);
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (resume_tx, resume_rx) = mpsc::sync_channel::<()>(1);
+
+        let started = Instant::now();
+        let connected = machine.feed("retryable", 12, wait, move |ready| {
+            let retry = ready.backoff(|| {}).expect("initial backoff accepted");
+            let _ = entered_tx.try_send(());
+            resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let ready = retry.begin().expect("retry resumed");
+            let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+            if ready.up(true, move || {
+                let _ = stop_tx.try_send(());
+            }) {
+                let _ = stop_rx.recv();
+            }
+        });
+        assert!(!connected);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "feed must return promptly when source enters backoff: {:?}",
+            started.elapsed()
+        );
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        {
+            let state = machine.lock();
+            assert!(!state.view.connected);
+            assert!(state.covers_scope(12));
+            let live = state.live_source.as_ref().expect("live source in backoff");
+            assert_eq!(live.scope, 12);
+            assert!(matches!(live.phase, SourcePhase::Backoff(_)));
+        }
+
+        // Same-scope feed during backoff returns false without spawning a duplicate.
+        let dup_started = Instant::now();
+        assert!(!machine.feed("dup", 12, wait, |_| {
+            panic!("must not spawn duplicate source during backoff");
+        }));
+        assert!(dup_started.elapsed() < Duration::from_millis(500));
+
+        // Once backoff ends and the retry succeeds, desktop becomes connected.
+        resume_tx.send(()).unwrap();
+        assert!(machine
+            .until(Instant::now() + Duration::from_secs(2), |s| s
+                .connected
+                .then_some(()))
+            .is_some());
+        assert!(matches!(
+            machine.lock().live_source.as_ref().map(|l| &l.phase),
+            Some(SourcePhase::Running(_))
+        ));
+        assert!(!machine.feed("stop", 0, wait, |_| {}));
+    }
+
+    #[test]
+    fn switching_during_backoff_wakes_and_joins_promptly() {
+        let machine: &'static DesktopState = Box::leak(Box::default());
+        let wait = Duration::from_secs(5);
+        let current = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let stop_called = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+
+        let c1 = Arc::clone(&current);
+        let m1 = Arc::clone(&max_concurrent);
+        let sc = Arc::clone(&stop_called);
+        let ex = Arc::clone(&exited);
+        assert!(!machine.feed("backing-off", 13, wait, move |ready| {
+            let active = c1.fetch_add(1, Ordering::AcqRel) + 1;
+            m1.fetch_max(active, Ordering::AcqRel);
+            let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+            let _retry = ready
+                .backoff(move || {
+                    sc.store(true, Ordering::Release);
+                    let _ = stop_tx.try_send(());
+                })
+                .expect("backoff accepted");
+            let _ = entered_tx.try_send(());
+            let _ = stop_rx.recv_timeout(Duration::from_secs(60));
+            ex.store(true, Ordering::Release);
+            c1.fetch_sub(1, Ordering::AcqRel);
+        }));
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let c2 = Arc::clone(&current);
+        let m2 = Arc::clone(&max_concurrent);
+        let switch_started = Instant::now();
+        assert!(machine.feed("next", 14, wait, move |ready| {
+            let active = c2.fetch_add(1, Ordering::AcqRel) + 1;
+            m2.fetch_max(active, Ordering::AcqRel);
+            let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+            if ready.up(true, move || {
+                let _ = stop_tx.try_send(());
+            }) {
+                let _ = stop_rx.recv();
+            }
+            c2.fetch_sub(1, Ordering::AcqRel);
+        }));
+        assert!(
+            switch_started.elapsed() < Duration::from_millis(500),
+            "switching out of backoff must exit promptly: {:?}",
+            switch_started.elapsed()
+        );
+        assert!(stop_called.load(Ordering::Acquire));
+        assert!(exited.load(Ordering::Acquire));
+        assert_eq!(max_concurrent.load(Ordering::Acquire), 1);
+        assert!(!machine.feed("stop", 0, wait, |_| {}));
+    }
+
+    #[test]
+    fn dropping_retry_abandons_backoff_and_drops_stop_outside_lock() {
+        struct LockCheckGuard {
+            machine: &'static DesktopState,
+            unlocked: Arc<AtomicBool>,
+            done_tx: mpsc::SyncSender<()>,
+        }
+        impl Drop for LockCheckGuard {
+            fn drop(&mut self) {
+                self.unlocked
+                    .store(self.machine.state.try_lock().is_ok(), Ordering::Release);
+                let _ = self.done_tx.try_send(());
+            }
+        }
+
+        let machine: &'static DesktopState = Box::leak(Box::default());
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let guard = LockCheckGuard {
+            machine,
+            unlocked: Arc::clone(&unlocked),
+            done_tx,
+        };
+        assert!(!machine.feed(
+            "abandon-backoff",
+            15,
+            Duration::from_secs(5),
+            move |ready| {
+                let retry = ready
+                    .backoff(move || {
+                        let _ = &guard;
+                    })
+                    .expect("backoff accepted");
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                drop(retry);
+            }
+        ));
+
+        release_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("backoff stop closure dropped on Retry::drop");
+        assert!(
+            unlocked.load(Ordering::Acquire),
+            "abandon_source must drop Backoff stop outside state lock"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while machine.lock().live_source.is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "abandoned backoff source must exit"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        let state = machine.lock();
+        assert_eq!(state.source, 0);
+        assert!(!state.view.connected);
+        assert!(!state.covers_scope(15));
     }
 }

@@ -220,11 +220,28 @@ mod native {
             let _ = desktop().feed("cua-ax-events-drain", 0, Duration::from_secs(2), |_| {});
             dispatch_main_sync(Duration::from_secs(2), || {});
 
+            // Without an Accessibility grant, `subscribe_for_test` must not
+            // report connected or stall teardown.
+            if !trusted {
+                let connected = desktop().feed(
+                    "cua-ax-events-untrusted",
+                    pid_a,
+                    Duration::from_secs(2),
+                    move |ready| platform_macos::events::subscribe_for_test(pid_a, ready),
+                );
+                assert!(!connected);
+                assert!(!desktop().snapshot().connected);
+                let _ = desktop().feed("cua-ax-events-drain", 0, Duration::from_secs(2), |_| {});
+                dispatch_main_sync(Duration::from_secs(2), || {});
+            }
+
             // Stalled-main-queue teardown regression: block `_dispatch_main_q`
             // longer than `MAIN_QUEUE_DETACH_TIMEOUT` while tearing down an
             // active observer, verify teardown returns cleanly without
             // finalizing off-thread, completes on thread 0 once unblocked, and
-            // allows subsequent attach/detach cycles to succeed.
+            // allows subsequent attach/detach cycles to succeed. Uses
+            // `attach_observer_for_test` because `subscribe` no longer parks an
+            // unsubscribed observer when required notifications cannot register.
             let detach_timeout = platform_macos::events::MAIN_QUEUE_DETACH_TIMEOUT_FOR_TEST;
             let finalized_before = platform_macos::events::finalized_count_for_test();
             let (stalled_exited_tx, stalled_exited_rx) = mpsc::sync_channel::<()>(1);
@@ -233,7 +250,7 @@ mod native {
                 pid_a,
                 Duration::from_secs(2),
                 move |ready| {
-                    platform_macos::events::subscribe_for_test(pid_a, ready);
+                    platform_macos::events::attach_observer_for_test(pid_a, ready);
                     let _ = stalled_exited_tx.try_send(());
                 },
             );
@@ -312,7 +329,7 @@ mod native {
                 pid_b,
                 Duration::from_secs(2),
                 move |ready| {
-                    platform_macos::events::subscribe_for_test(pid_b, ready);
+                    platform_macos::events::attach_observer_for_test(pid_b, ready);
                     let _ = post_exited_tx.try_send(());
                 },
             );
