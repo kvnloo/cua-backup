@@ -305,9 +305,37 @@ struct PopupCheckResult<E> {
     observed: Option<PopupCheckObservation<E>>,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
 struct PopupElementDetails {
     current: String,
     label: String,
+}
+
+unsafe fn read_popup_details_within(
+    element: AXUIElementRef,
+    deadline: Option<std::time::Instant>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> PopupElementDetails {
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+        || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+    {
+        return PopupElementDetails::default();
+    }
+    let [value, title, description] = crate::ax::batch::copy_string_attrs_within_cancellable(
+        element,
+        ["AXValue", "AXTitle", "AXDescription"],
+        deadline,
+        cancel,
+    )
+    .0;
+    let label = match title {
+        Some(title) if !title.is_empty() => title,
+        _ => description.unwrap_or_default(),
+    };
+    PopupElementDetails {
+        current: value.unwrap_or_default(),
+        label,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,7 +377,6 @@ trait PopupCheckOps {
 
 struct LivePopupCheckOps<'a> {
     pid: i32,
-    window_id: u32,
     deadline: std::time::Instant,
     cancel: &'a std::sync::atomic::AtomicBool,
     would_raise: bool,
@@ -414,29 +441,14 @@ impl PopupCheckOps for LivePopupCheckOps<'_> {
     fn is_page_drawn_dropdown(&mut self, element: &Self::Element) -> bool {
         super::popup::is_page_drawn_dropdown_within(
             self.pid,
-            self.window_id,
             **element,
             Some(self.deadline),
+            Some(self.cancel),
         )
     }
 
     fn read_popup_details(&mut self, element: &Self::Element) -> PopupElementDetails {
-        let [value, title, description] = unsafe {
-            crate::ax::batch::copy_string_attrs_within(
-                **element,
-                ["AXValue", "AXTitle", "AXDescription"],
-                Some(self.deadline),
-            )
-            .0
-        };
-        let label = match title {
-            Some(title) if !title.is_empty() => title,
-            _ => description.unwrap_or_default(),
-        };
-        PopupElementDetails {
-            current: value.unwrap_or_default(),
-            label,
-        }
+        unsafe { read_popup_details_within(**element, Some(self.deadline), Some(self.cancel)) }
     }
 }
 
@@ -527,10 +539,12 @@ fn popup_key_refusal_with<O: PopupCheckOps>(
                                 in_window: Some(element),
                                 element_window: Some(wid),
                             }),
-                            Some(wid) if !window_has_sheets => Some(PopupCheckObservation {
-                                in_window: None,
-                                element_window: Some(wid),
-                            }),
+                            // Leave `observed = None` when `wid != window_id` rather
+                            // than caching `in_window = None`: even when
+                            // `window_has_sheets` is `false`, `AXWindow` may be an
+                            // attached `AXSheet` with its own CGWindowID, and caching
+                            // `in_window = None` would cause
+                            // `dispatch_with_ax_oracle_cached` to skip AX confirmation.
                             _ => None,
                         },
                         None => None,
@@ -1085,7 +1099,6 @@ impl super::backend::Native {
                                 let cancel_ws = cancel.as_ref();
                                 let mut ops = LivePopupCheckOps {
                                     pid,
-                                    window_id: wid,
                                     deadline,
                                     cancel: cancel.as_ref(),
                                     would_raise: true,
@@ -2031,7 +2044,9 @@ mod tests {
     struct FakePopupOps {
         focused: Result<FocusedProbe<FakeAxNode>, AxIpcStop>,
         role_and_window_err: Option<AxIpcStop>,
+        owning_window_id_err: Option<AxIpcStop>,
         sheet_child_err: Option<AxIpcStop>,
+        nearest_ancestor_err: Option<AxIpcStop>,
         menu_open: Result<bool, AxIpcStop>,
         would_raise: bool,
         page_drawn: bool,
@@ -2052,7 +2067,9 @@ mod tests {
             Self {
                 focused,
                 role_and_window_err: None,
+                owning_window_id_err: None,
                 sheet_child_err: None,
+                nearest_ancestor_err: None,
                 menu_open: Ok(false),
                 would_raise: true,
                 page_drawn: false,
@@ -2107,6 +2124,9 @@ mod tests {
             window: &Self::Element,
         ) -> Result<Option<AxWindowId>, AxIpcStop> {
             self.owning_window_id_calls += 1;
+            if let Some(err) = self.owning_window_id_err {
+                return Err(err);
+            }
             Ok(window.owning_window_id)
         }
 
@@ -2123,6 +2143,9 @@ mod tests {
             element: &Self::Element,
         ) -> Result<Option<AxWindowId>, AxIpcStop> {
             self.nearest_ancestor_calls += 1;
+            if let Some(err) = self.nearest_ancestor_err {
+                return Err(err);
+            }
             Ok(element.nearest_ancestor)
         }
 
@@ -2666,12 +2689,92 @@ mod tests {
             Err(AxIpcStop::AppUnresponsive)
         ));
 
-        let mut ops = FakePopupOps::new(Ok(FocusedProbe::Element(popup)));
+        let mut ops = FakePopupOps::new(Ok(FocusedProbe::Element(popup.clone())));
         ops.menu_open = Err(AxIpcStop::Timeout);
         assert!(matches!(
             popup_key_refusal_with(42, 7, None, None, false, "pressing \"space\"", &mut ops),
             Err(AxIpcStop::Timeout)
         ));
+
+        // `AppUnresponsive` from `owning_window_id` and `nearest_window_ancestor`
+        // propagates fail-closed instead of collapsing to `Ok(None)`.
+        let mut ops = FakePopupOps::new(Ok(FocusedProbe::Element(popup.clone())));
+        ops.owning_window_id_err = Some(AxIpcStop::AppUnresponsive);
+        assert!(matches!(
+            popup_key_refusal_with(42, 7, None, None, true, "pressing \"space\"", &mut ops),
+            Err(AxIpcStop::AppUnresponsive)
+        ));
+
+        let mut ops = FakePopupOps::new(Ok(FocusedProbe::Element(popup)));
+        ops.nearest_ancestor_err = Some(AxIpcStop::AppUnresponsive);
+        assert!(matches!(
+            popup_key_refusal_with(42, 7, None, None, true, "pressing \"space\"", &mut ops),
+            Err(AxIpcStop::AppUnresponsive)
+        ));
+    }
+
+    #[test]
+    fn non_popup_with_mismatched_ax_window_leaves_observed_none_and_details_respect_cancel() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        // Focused text field whose `AXWindow` is an attached `AXSheet` (wid 200)
+        // while targeting parent window 7 with `window_has_sheets == false`.
+        let sheet = FakeAxNode {
+            id: 20,
+            role: Some("AXSheet"),
+            window: None,
+            window_id: Some(200),
+            owning_window_id: Some(AxWindowId::sheet(200, 7)),
+            has_sheet_child: false,
+            nearest_ancestor: None,
+            value: "",
+            label: "",
+        };
+        let sheet_field = FakeAxNode::element(21, "AXTextField", sheet);
+        let mut ops = FakePopupOps::new(Ok(FocusedProbe::Element(sheet_field)));
+        let res = popup_key_refusal_with(42, 7, None, None, false, "pressing \"space\"", &mut ops)
+            .expect("ok");
+        assert!(res.refusal.is_none());
+        assert_eq!(res.observed, None);
+        assert_eq!(ops.sheet_child_calls, 0);
+
+        // `ActionWindowSnapshot` stays unseeded (not `Some(None)`), so
+        // `dispatch_with_ax_oracle_cached` still confirms AX changes on the
+        // attached sheet keystroke.
+        let mut snapshot = crate::windows::ActionWindowSnapshot::default();
+        let cached = build_cached_focused_observation::<Ax>(42, true, 10, Some((1, 5)), None);
+        assert!(cached.is_none());
+        apply_popup_check_outcome(
+            &mut snapshot,
+            42,
+            7,
+            Ok(Ok((
+                res.refusal,
+                crate::windows::OnScreenWindows::default(),
+                cached,
+            ))),
+        )
+        .expect("ok");
+        assert_eq!(
+            snapshot.cached_focused_element_window_at(42, 7, true, 10, Some((1, 5))),
+            None
+        );
+
+        // `read_popup_details_within` short-circuits immediately when cancelled or expired.
+        let app = Ax::app(std::process::id() as i32).expect("self AXUIElement");
+        let cancelled = AtomicBool::new(true);
+        let active = AtomicBool::new(false);
+        let future = Instant::now() + Duration::from_secs(5);
+        let expired = Instant::now() - Duration::from_millis(10);
+        assert_eq!(
+            unsafe { read_popup_details_within(*app, Some(future), Some(&cancelled)) },
+            PopupElementDetails::default()
+        );
+        assert_eq!(
+            unsafe { read_popup_details_within(*app, Some(expired), Some(&active)) },
+            PopupElementDetails::default()
+        );
     }
 
     #[tokio::test]

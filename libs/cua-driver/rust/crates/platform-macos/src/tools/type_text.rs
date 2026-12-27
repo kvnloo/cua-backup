@@ -35,7 +35,10 @@ use crate::ax::bindings::{
     ancestry, copy_range_attr, copy_string_attr, kAXErrorSuccess, set_range_attr, set_string_attr,
     AXUIElementRef, Ax,
 };
-use crate::ax::exact_target::{addressed_or_focused, focused_element_in_window};
+use crate::ax::exact_target::{
+    addressed_or_focused, focused_element_in_window, read_parent_within, read_role_within,
+};
+use crate::ax::responsiveness::AxIpcStop;
 use crate::events::{AxSignal, AxWait};
 use crate::input::keyboard::KeyForwarder;
 use crate::key_focus_guard::KEY_FOCUS;
@@ -760,6 +763,9 @@ fn foreground_settle_ms(pid: i32, frontmost_pid: Option<i32>) -> u64 {
     }
 }
 
+/// Maximum `AXParent` hops scanned when checking for an `AXWebArea` ancestor.
+const MAX_WEB_AREA_DEPTH: usize = 40;
+
 /// True when the addressed (or focused) AX element sits inside a web-content
 /// subtree — an `AXWebArea` ancestor. That covers every Chromium / WebKit /
 /// Electron rendered surface (Chrome, Safari, Slack, VS Code, X's compose box…),
@@ -770,6 +776,69 @@ fn foreground_settle_ms(pid: i32, frontmost_pid: Option<i32>) -> u64 {
 /// the window/app boundary.
 pub(super) fn target_in_web_area(pid: i32, element: Option<usize>, window_id: Option<u32>) -> bool {
     web_readback_is_untrusted(classify_target_web_area(pid, element, window_id))
+}
+
+fn walk_web_area_within<E, R, P>(
+    start: E,
+    max_depth: usize,
+    mut read_role: R,
+    mut read_parent: P,
+) -> Result<bool, AxIpcStop>
+where
+    R: FnMut(&E) -> Result<Option<String>, AxIpcStop>,
+    P: FnMut(&E) -> Result<Option<E>, AxIpcStop>,
+{
+    let mut current = Some(start);
+    for depth in 0..max_depth {
+        let Some(node) = current else {
+            break;
+        };
+        match read_role(&node)?.as_deref() {
+            Some("AXWebArea") => return Ok(true),
+            Some("AXWindow" | "AXApplication") | None => return Ok(false),
+            Some(_) => {}
+        }
+        current = if depth + 1 < max_depth {
+            read_parent(&node)?
+        } else {
+            None
+        };
+    }
+    Ok(false)
+}
+
+/// Like [`target_in_web_area`], for an explicit `element`, clamping every hop's
+/// `AXRole` and `AXParent` IPC to `deadline` and checking `cancel` before each
+/// read (restoring per-element timeouts on drop). Returns `false` on stop,
+/// cancellation, deadline expiry, or null elements so callers never block past
+/// `deadline` or treat an unproven control as a page-drawn dropdown.
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef` (or null) for the duration
+/// of the call.
+pub(super) unsafe fn target_in_web_area_within(
+    element: AXUIElementRef,
+    deadline: Option<std::time::Instant>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> bool {
+    use std::sync::atomic::Ordering;
+
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire))
+        || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+    {
+        return false;
+    }
+    let Some(start) = Ax::retain(element) else {
+        return false;
+    };
+    walk_web_area_within(
+        start,
+        MAX_WEB_AREA_DEPTH,
+        |node| read_role_within(**node, deadline, cancel),
+        |node| read_parent_within(**node, deadline, cancel),
+    )
+    .unwrap_or(false)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -803,7 +872,7 @@ pub(super) fn classify_target_web_area(
             None => WebAreaClassification::NonWebContent,
         };
     };
-    for node in unsafe { ancestry(*start, 40) } {
+    for node in unsafe { ancestry(*start, MAX_WEB_AREA_DEPTH) } {
         match unsafe { copy_string_attr(*node, "AXRole") }.as_deref() {
             Some("AXWebArea") => return WebAreaClassification::WebContent,
             // No web area lives above the window/app root — stop.
@@ -2719,5 +2788,114 @@ mod tests {
         assert_eq!(cache.clone().as_deref().expect("reused").len(), 1);
         cache.clear();
         assert!(cache.as_deref().is_none());
+    }
+
+    #[test]
+    fn target_in_web_area_within_short_circuits_on_cancel_deadline_and_stop() {
+        use super::{target_in_web_area_within, walk_web_area_within, MAX_WEB_AREA_DEPTH};
+        use crate::ax::bindings::Ax;
+        use crate::ax::responsiveness::AxIpcStop;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        // Finds `AXWebArea` and stops without inspecting further ancestors.
+        let mut parent_reads = 0usize;
+        assert_eq!(
+            walk_web_area_within(
+                0usize,
+                MAX_WEB_AREA_DEPTH,
+                |&n| Ok(Some(if n == 2 { "AXWebArea" } else { "AXGroup" }.into())),
+                |&n| {
+                    parent_reads += 1;
+                    Ok(Some(n + 1))
+                },
+            ),
+            Ok(true)
+        );
+        assert_eq!(parent_reads, 2);
+
+        // Stops at `AXWindow` and does not read past `max_depth`.
+        assert_eq!(
+            walk_web_area_within(
+                0usize,
+                MAX_WEB_AREA_DEPTH,
+                |&n| Ok(Some(if n == 1 { "AXWindow" } else { "AXGroup" }.into())),
+                |&n| Ok(Some(n + 1)),
+            ),
+            Ok(false)
+        );
+        let mut deep_parent_reads = 0usize;
+        assert_eq!(
+            walk_web_area_within(
+                0usize,
+                5,
+                |_| Ok(Some("AXGroup".into())),
+                |&n| {
+                    deep_parent_reads += 1;
+                    Ok(Some(n + 1))
+                },
+            ),
+            Ok(false)
+        );
+        assert_eq!(deep_parent_reads, 4);
+
+        // Cancellation / deadline / `AppUnresponsive` immediately stops the walk.
+        let cancel = AtomicBool::new(false);
+        let mut hops = 0usize;
+        assert_eq!(
+            walk_web_area_within(
+                0usize,
+                MAX_WEB_AREA_DEPTH,
+                |&n| {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(AxIpcStop::Timeout);
+                    }
+                    hops += 1;
+                    if n == 1 {
+                        cancel.store(true, Ordering::Release);
+                    }
+                    Ok(Some("AXGroup".into()))
+                },
+                |&n| {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(AxIpcStop::Timeout);
+                    }
+                    Ok(Some(n + 1))
+                },
+            ),
+            Err(AxIpcStop::Timeout)
+        );
+        assert_eq!(hops, 2);
+
+        let mut unresponsive_hops = 0usize;
+        assert_eq!(
+            walk_web_area_within(
+                0usize,
+                MAX_WEB_AREA_DEPTH,
+                |&n| {
+                    unresponsive_hops += 1;
+                    if n == 0 {
+                        Err(AxIpcStop::AppUnresponsive)
+                    } else {
+                        Ok(Some("AXWebArea".into()))
+                    }
+                },
+                |_| panic!("must not read parent after AppUnresponsive"),
+            ),
+            Err(AxIpcStop::AppUnresponsive)
+        );
+        assert_eq!(unresponsive_hops, 1);
+
+        // Live wrapper returns `false` immediately on cancel, expired deadline, or null.
+        let app = Ax::app(std::process::id() as i32).expect("self AXUIElement");
+        let cancelled = AtomicBool::new(true);
+        let active = AtomicBool::new(false);
+        let expired = Instant::now() - Duration::from_millis(10);
+        let future = Instant::now() + Duration::from_secs(5);
+        assert!(unsafe { !target_in_web_area_within(*app, Some(future), Some(&cancelled)) });
+        assert!(unsafe { !target_in_web_area_within(*app, Some(expired), Some(&active)) });
+        assert!(unsafe {
+            !target_in_web_area_within(std::ptr::null_mut(), Some(future), Some(&active))
+        });
     }
 }

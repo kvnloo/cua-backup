@@ -10,6 +10,7 @@
 //! would raise the window, so the item is chosen in the closed popup by typing
 //! its title.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use cua_driver_core::desktop_state::desktop;
@@ -226,34 +227,57 @@ fn popup_menu_closed(popup: AXUIElementRef, pid: i32, before: &[u32], deadline: 
 /// menu children so a `<select>` is never missed.
 // shortcut: a <select> with no <option> looks page-drawn here; add a DOM check if that ever matters.
 fn popup_has_menu_children(popup: AXUIElementRef) -> bool {
-    popup_has_menu_children_within(popup, None)
+    popup_has_menu_children_within(popup, None, None)
 }
 
-fn popup_has_menu_children_within(popup: AXUIElementRef, caller_deadline: Option<Instant>) -> bool {
+fn popup_has_menu_children_within(
+    popup: AXUIElementRef,
+    caller_deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> bool {
     use crate::ax::responsiveness::{apply_messaging_timeout, ElementTimeoutReset};
 
-    let default_deadline = Instant::now() + POPUP_CHILD_PROBE_BUDGET;
+    let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+    if cancelled() {
+        return true;
+    }
+    let now = Instant::now();
+    let default_deadline = now + POPUP_CHILD_PROBE_BUDGET;
     let deadline = caller_deadline.map_or(default_deadline, |d| d.min(default_deadline));
+    if now >= deadline {
+        return true;
+    }
     let Some(popup) = (unsafe { Ax::retain(popup) }) else {
         return true;
     };
-    let _reset = ElementTimeoutReset::new(&popup);
     if unsafe { apply_messaging_timeout(*popup, Some(deadline), POPUP_CHILD_READ_TIMEOUT_SECONDS) }
         .is_none()
     {
         return true;
     }
+    let _reset = ElementTimeoutReset::new(&popup);
     let Ok(children) = (unsafe { copy_children_checked(*popup) }) else {
         return true;
     };
+    if cancelled() {
+        return true;
+    }
     children.len() > MAX_POPUP_CHILDREN
         || children.iter().any(|child| {
-            let _child_reset = ElementTimeoutReset::new(child);
-            unsafe {
-                apply_messaging_timeout(**child, Some(deadline), POPUP_CHILD_READ_TIMEOUT_SECONDS)
+            if cancelled()
+                || unsafe {
+                    apply_messaging_timeout(
+                        **child,
+                        Some(deadline),
+                        POPUP_CHILD_READ_TIMEOUT_SECONDS,
+                    )
+                }
+                .is_none()
+            {
+                return true;
             }
-            .is_none()
-                || counts_as_menu(unsafe { copy_string_attr(**child, "AXRole") }.as_deref())
+            let _child_reset = ElementTimeoutReset::new(child);
+            counts_as_menu(unsafe { copy_string_attr(**child, "AXRole") }.as_deref())
         })
 }
 
@@ -275,20 +299,23 @@ fn is_chromium_web_popup(pid: i32, window_id: u32, element: AXUIElementRef) -> b
 /// Whether `element` is a page-drawn dropdown (`<button aria-haspopup>`) in a
 /// Chromium or Electron page: opening it raises no window, by click or by key.
 /// Assumes the caller already confirmed `AXRole == "AXPopUpButton"` and bounds
-/// the child probe by `deadline`, failing closed to `false` once `deadline` has
-/// elapsed so a `<select>` is never missed.
+/// both the `AXWebArea` walk and child probe by `deadline` and `cancel`,
+/// failing closed to `false` on stop, cancellation, or expiry so a `<select>`
+/// is never missed.
 pub(super) fn is_page_drawn_dropdown_within(
     pid: i32,
-    window_id: u32,
     element: AXUIElementRef,
     deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
 ) -> bool {
-    if deadline.is_some_and(|d| Instant::now() >= d) {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire))
+        || deadline.is_some_and(|d| Instant::now() >= d)
+    {
         return false;
     }
     super::type_text::is_chromium_embedder(pid)
-        && super::type_text::target_in_web_area(pid, Some(element as usize), Some(window_id))
-        && !popup_has_menu_children_within(element, deadline)
+        && unsafe { super::type_text::target_in_web_area_within(element, deadline, cancel) }
+        && !popup_has_menu_children_within(element, deadline, cancel)
 }
 
 /// Refusal for a background press that would open a Chromium `<select>` menu
@@ -1174,5 +1201,43 @@ mod tests {
     fn matches_value_when_title_differs() {
         let options = vec![("Duplicate of".to_owned(), "dup".to_owned())];
         assert_eq!(matching_option(&options, "DUP"), Some(0));
+    }
+
+    #[test]
+    fn page_drawn_dropdown_and_child_probe_short_circuit_on_cancel_or_deadline() {
+        use super::{is_page_drawn_dropdown_within, popup_has_menu_children_within};
+        use crate::ax::bindings::Ax;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let pid = std::process::id() as i32;
+        let app = Ax::app(pid).expect("self AXUIElement");
+        let cancelled = AtomicBool::new(true);
+        let active = AtomicBool::new(false);
+        let expired = Instant::now() - Duration::from_millis(10);
+        let future = Instant::now() + Duration::from_secs(5);
+
+        assert!(popup_has_menu_children_within(
+            *app,
+            Some(future),
+            Some(&cancelled)
+        ));
+        assert!(popup_has_menu_children_within(
+            *app,
+            Some(expired),
+            Some(&active)
+        ));
+        assert!(!is_page_drawn_dropdown_within(
+            pid,
+            *app,
+            Some(future),
+            Some(&cancelled)
+        ));
+        assert!(!is_page_drawn_dropdown_within(
+            pid,
+            *app,
+            Some(expired),
+            Some(&active)
+        ));
     }
 }
