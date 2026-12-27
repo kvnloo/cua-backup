@@ -509,6 +509,14 @@ impl super::backend::Native {
         let pre_focus_ptr: Option<usize> = pre_focus_guard.as_ref().map(|g| g.as_ptr());
         let mut action_snapshot = crate::windows::ActionWindowSnapshot::default();
         let mut allow_cached_window = !fg && !locked_input && point.is_none();
+        if allow_cached_window {
+            if let Some(cached) = u32::try_from(pid)
+                .ok()
+                .and_then(crate::windows::cached_on_screen_for_observed_pid)
+            {
+                action_snapshot.seed_on_screen(cached);
+            }
+        }
 
         // An arrow, Space or Return on a closed popup button opens its menu,
         // and in a window another app covers that raises the window above the
@@ -659,6 +667,7 @@ impl super::backend::Native {
             }
         }
 
+        action_snapshot.invalidate_on_screen_if_epoch_changed();
         let under_lock = match window_id.filter(|_| !fg) {
             Some(wid) => {
                 let gate_started = std::time::Instant::now();
@@ -685,6 +694,7 @@ impl super::backend::Native {
         // any key (or focus click) goes out; otherwise refuse (window_not_key).
         // Under a lock it cannot be confirmed, and the caller accepted that.
         if key_scope.is_none() {
+            action_snapshot.invalidate_on_screen_if_epoch_changed();
             let hints = match window_id.filter(|_| !fg && !under_lock) {
                 Some(wid) => super::KeyScopeHints {
                     focused_window: action_snapshot.cached_focused_window_with_epoch(),
@@ -791,6 +801,7 @@ impl super::backend::Native {
         // WindowServer IPCs.
         let watch_started = std::time::Instant::now();
         let snap_result = spawn_blocking(move || {
+            action_snapshot.invalidate_on_screen_if_epoch_changed();
             let prior_front = action_snapshot.prior_front();
             let watch_snapshot =
                 crate::window_change_detector::WindowChangeDetector::snapshot_with_windows(

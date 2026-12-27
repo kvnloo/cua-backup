@@ -1177,7 +1177,10 @@ pub(crate) fn invalidate_frontmost_pid_cache() {
     lock_frontmost_pid_cache(frontmost_pid_cache()).invalidate();
 }
 
-#[cfg(test)]
+/// Monotonic counter bumped whenever the cached frontmost process pid is
+/// invalidated (workspace activation/deactivation/hide/terminate/session
+/// notifications, AX activation events, explicit invalidation, or observer
+/// installation).
 pub(crate) fn frontmost_pid_cache_generation() -> u64 {
     lock_frontmost_pid_cache(frontmost_pid_cache()).generation
 }

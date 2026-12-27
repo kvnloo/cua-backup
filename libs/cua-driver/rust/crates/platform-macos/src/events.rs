@@ -94,6 +94,7 @@ struct ActiveObserver {
 static ACTIVE_OBSERVER: Mutex<Option<ActiveObserver>> = Mutex::new(None);
 static CURRENT_GENERATION: AtomicU64 = AtomicU64::new(0);
 static FOCUSED_UI_ELEMENT_EPOCH: AtomicU64 = AtomicU64::new(0);
+static MENU_EPOCH: AtomicU64 = AtomicU64::new(0);
 static DISPATCH_OVERFLOW_DROPPED: AtomicU64 = AtomicU64::new(0);
 static FINALIZED_ON_MAIN_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -106,6 +107,18 @@ fn is_current_generation(generation: u64) -> bool {
 /// cache invalidation hook without nesting mutexes.
 pub(crate) fn invalidate_focused_ui_element_epoch() {
     FOCUSED_UI_ELEMENT_EPOCH.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Monotonic counter bumped whenever `AXMenuOpened` or `AXMenuClosed` is
+/// observed for a non-self process.
+pub(crate) fn menu_epoch() -> u64 {
+    MENU_EPOCH.load(Ordering::SeqCst)
+}
+
+/// Advance the monotonic counter tracking `AXMenuOpened` / `AXMenuClosed`
+/// transitions. Lock-free and safe to call from `CFRunLoopGetMain()`.
+pub(crate) fn bump_menu_epoch() {
+    MENU_EPOCH.fetch_add(1, Ordering::SeqCst);
 }
 
 fn lookup_active_observer(observer_addr: usize) -> Option<ActiveObserver> {
@@ -589,6 +602,9 @@ fn note_ax_notification_in_callback(pid: u32, name: &str) -> bool {
     if !content && !matches!(name, "AXMoved" | "AXResized") {
         invalidate_focused_ui_element_epoch();
     }
+    if matches!(name, "AXMenuOpened" | "AXMenuClosed") {
+        bump_menu_epoch();
+    }
     if matches!(
         name,
         "AXApplicationDeactivated"
@@ -786,10 +802,12 @@ fn handle_raw_event(raw: RawAxEvent) {
             }
         }
         "AXMenuOpened" => {
+            bump_menu_epoch();
             crate::input::skylight::invalidate_primed_key_windows();
             Event::Menu(window, true)
         }
         "AXMenuClosed" => {
+            bump_menu_epoch();
             crate::input::skylight::invalidate_primed_key_windows();
             Event::Menu(window, false)
         }
@@ -971,6 +989,7 @@ fn teardown_observer(
     //    until the finalizer below releases it on OS thread 0.
     CURRENT_GENERATION.fetch_add(1, Ordering::AcqRel);
     crate::input::skylight::invalidate_primed_key_windows();
+    crate::windows::clear_on_screen_cache();
     if let Some(aborted) = aborted {
         aborted.store(true, Ordering::Release);
     }
@@ -1122,6 +1141,7 @@ fn subscribe(pid: u32, ready: Ready) {
     });
     invalidate_focused_ui_element_epoch();
     crate::input::skylight::invalidate_primed_key_windows();
+    crate::windows::clear_on_screen_cache();
 
     // FIFO ordering on `_dispatch_main_q` guarantees every
     // `___AXObserverAddNotificationAndCheckRemote_block_invoke` enqueued above
@@ -1159,6 +1179,7 @@ fn subscribe(pid: u32, ready: Ready) {
             if subscribed && !stopped.load(Ordering::Acquire) {
                 invalidate_focused_ui_element_epoch();
                 crate::input::skylight::invalidate_primed_key_windows();
+                crate::windows::clear_on_screen_cache();
                 mark_active_observer_attached(observer_addr, generation);
             }
             let _ = stop_rx.recv();
@@ -1958,13 +1979,29 @@ mod tests {
             "AXMenuClosed",
         ] {
             let before = crate::input::skylight::thread_primed_invalidations_for_test();
+            let menu_before = menu_epoch();
             assert!(!note_ax_notification_in_callback(foreign_pid, note));
             assert_eq!(
                 crate::input::skylight::thread_primed_invalidations_for_test(),
                 before + 1,
                 "{note} must invalidate PrimedKeyWindows immediately in callback"
             );
+            if matches!(note, "AXMenuOpened" | "AXMenuClosed") {
+                assert_ne!(
+                    menu_epoch(),
+                    menu_before,
+                    "{note} must bump MENU_EPOCH immediately in callback"
+                );
+            }
         }
+        assert!(
+            (0..50).any(|_| {
+                let before = menu_epoch();
+                note_ax_notification_in_callback(std::process::id(), "AXMenuOpened");
+                menu_epoch() == before
+            }),
+            "own-process AXMenuOpened must not bump MENU_EPOCH"
+        );
 
         // Content notices are handled here: no cache, no dispatch, and no
         // desktop change, but the wait armed for them ends.

@@ -1405,6 +1405,14 @@ impl super::backend::Native {
         // background, matching the existing contract and result label.
         let fg = delivery_mode.is_foreground() && window_id.is_some();
         let background_wid = window_id.filter(|_| !fg);
+        if background_wid.is_some() && snapshot.on_screen().as_deref().is_none() {
+            if let Some(cached) = u32::try_from(pid)
+                .ok()
+                .and_then(crate::windows::cached_on_screen_for_observed_pid)
+            {
+                snapshot.seed_on_screen(cached);
+            }
+        }
         let (x, y) = aim.screen;
         let cursors = &self.state.cursor_registry;
         let draws = Dispatch::draw_cursor();
@@ -1513,6 +1521,7 @@ impl super::backend::Native {
         let undo = cua_driver_core::desktop_state::UndoWatch::arm();
         let before_press_front = before_press.flatten();
         let prefocus_result = spawn_blocking(move || {
+            snapshot.invalidate_on_screen_if_epoch_changed();
             let current_front = snapshot.prior_front();
             let known_front = snapshot.cached_front_process_pid();
             let prior_front = effective_prior_front(before_press_front, current_front, pid);
