@@ -60,7 +60,7 @@ use std::time::{Duration, Instant};
 /// screen-saver, session-switch, and display-sleep/wake notification
 /// invalidates the cache without synthesizing `true` so the next check confirms
 /// `CGSSessionScreenIsLocked` live; locked (`true`) results are never cached.
-const SCREEN_LOCK_CACHE_TTL: Duration = Duration::from_secs(60);
+pub(crate) const SCREEN_LOCK_CACHE_TTL: Duration = Duration::from_secs(60);
 
 const DISTRIBUTED_INVALIDATION_NOTIFICATIONS: &[&str] = &[
     "com.apple.screenIsLocked",
@@ -75,7 +75,7 @@ const WORKSPACE_INVALIDATION_NOTIFICATIONS: &[&str] = &[
     "NSWorkspaceScreensDidWakeNotification",
 ];
 
-struct ScreenLockCache {
+pub(crate) struct ScreenLockCache {
     /// Incremented on every notification or invalidation (including a live
     /// `locked = true` probe) so a concurrent `CGSessionCopyCurrentDictionary`
     /// read started before the transition cannot write a stale `false` back.
@@ -113,11 +113,48 @@ impl ScreenLockCache {
         }
     }
 
+    fn cached_unlocked(&self, now: Instant, ttl: Duration) -> Option<bool> {
+        if !self.observer_installed {
+            return None;
+        }
+        let (false, fetched_at) = self.entry? else {
+            return None;
+        };
+        let age = now
+            .checked_duration_since(fetched_at)
+            .unwrap_or(Duration::ZERO);
+        (age < ttl).then_some(false)
+    }
+
     fn mark_observer_installed(&mut self) {
         if !self.observer_installed {
             self.observer_installed = true;
             self.invalidate();
         }
+    }
+}
+
+#[cfg(test)]
+impl ScreenLockCache {
+    pub(crate) fn for_test() -> Mutex<Self> {
+        Mutex::new(Self::new())
+    }
+
+    pub(crate) fn seed_for_test(
+        cache: &Mutex<Self>,
+        observer_installed: bool,
+        entry: Option<(bool, Instant)>,
+    ) {
+        let mut guard = lock_screen_lock_cache(cache);
+        guard.observer_installed = observer_installed;
+        guard.entry = entry;
+    }
+
+    pub(crate) fn invalidate_for_test(cache: &Mutex<Self>) {
+        let _guard = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        handle_screen_lock_invalidation_on(cache);
     }
 }
 
@@ -146,16 +183,8 @@ where
 {
     let (generation, should_store) = {
         let guard = lock_screen_lock_cache(cache);
-        if guard.observer_installed {
-            let current = now();
-            if let Some((false, fetched_at)) = guard.entry {
-                let age = current
-                    .checked_duration_since(fetched_at)
-                    .unwrap_or(Duration::ZERO);
-                if age < ttl {
-                    return false;
-                }
-            }
+        if guard.observer_installed && guard.cached_unlocked(now(), ttl) == Some(false) {
+            return false;
         }
         (guard.generation, guard.observer_installed)
     };
@@ -187,12 +216,25 @@ where
     locked
 }
 
+pub(crate) fn screen_locked_if_cached_with(
+    cache: &Mutex<ScreenLockCache>,
+    ttl: Duration,
+    now: Instant,
+) -> Option<bool> {
+    lock_screen_lock_cache(cache).cached_unlocked(now, ttl)
+}
+
 fn screen_locked_fresh_with<N, F>(cache: &Mutex<ScreenLockCache>, now: N, probe: F) -> bool
 where
     N: Fn() -> Instant,
     F: FnOnce() -> bool,
 {
     screen_locked_fresh_recordable_with(cache, now, || true, probe)
+}
+
+fn handle_screen_lock_invalidation_on(cache: &Mutex<ScreenLockCache>) {
+    lock_screen_lock_cache(cache).invalidate();
+    crate::input::skylight::invalidate_primed_key_windows();
 }
 
 /// Subscribe once to lock, unlock, screen-saver, session-switch, and
@@ -202,8 +244,7 @@ where
 /// entry so the next check confirms lock state live. Safe to call from any
 /// thread; no-op without graphic access.
 pub(crate) fn handle_screen_lock_invalidation() {
-    lock_screen_lock_cache(screen_lock_cache()).invalidate();
-    crate::input::skylight::invalidate_primed_key_windows();
+    handle_screen_lock_invalidation_on(screen_lock_cache());
 }
 
 pub(crate) fn install_screen_lock_observer() -> bool {
@@ -326,8 +367,9 @@ fn read_screen_locked_live() -> bool {
 /// behind the lock screen (`loginwindow` frontmost) even before a password is
 /// required, and while that holds every app's `AXWindows` reads as empty.
 /// Callers that require an uncached check even when recently unlocked (such as
-/// `locked_input`, degraded AX reads where `AXWindows` is empty, or post-wake
-/// shield polling) call [`screen_locked_fresh`]. `false` when the session
+/// per-key `locked_input` dispatch checks, degraded AX reads where `AXWindows`
+/// is empty or the app is unresponsive, or post-wake shield polling) call
+/// [`screen_locked_fresh`] or [`screen_locked_fresh_bounded`]. `false` when the session
 /// dictionary is unavailable (no window-server session) or the key is absent.
 pub fn screen_locked() -> bool {
     if !has_graphic_access() {
@@ -340,6 +382,18 @@ pub fn screen_locked() -> bool {
         Instant::now,
         read_screen_locked_live,
     )
+}
+
+/// Returns `Some(false)` when the session lock-state notification observer is
+/// installed and the cache holds an uninvalidated unlocked (`false`) entry
+/// younger than [`SCREEN_LOCK_CACHE_TTL`].
+///
+/// Returns `None` without calling `CGSessionCopyCurrentDictionary` when the
+/// observer is not installed, the cache is empty, expired, or invalidated, or
+/// any cached entry is `true` (locked observations are never served from cache
+/// so recovery probes always confirm live).
+pub(crate) fn screen_locked_if_cached() -> Option<bool> {
+    screen_locked_if_cached_with(screen_lock_cache(), SCREEN_LOCK_CACHE_TTL, Instant::now())
 }
 
 /// Uncached read of `CGSSessionScreenIsLocked` via
@@ -1003,5 +1057,81 @@ mod tests {
             || true,
         ));
         assert!(lock_screen_lock_cache(&cache).entry.is_none());
+    }
+
+    #[test]
+    fn screen_locked_if_cached_requires_observer_fresh_unlocked_and_uninvalidated() {
+        let cache = Mutex::new(ScreenLockCache::new());
+        let t0 = Instant::now();
+        let ttl = SCREEN_LOCK_CACHE_TTL;
+
+        // Empty cache misses before and after observer installation.
+        assert_eq!(screen_locked_if_cached_with(&cache, ttl, t0), None);
+        ScreenLockCache::seed_for_test(&cache, true, None);
+        assert_eq!(screen_locked_if_cached_with(&cache, ttl, t0), None);
+
+        // Fresh unlocked entry without observer installed misses fail-closed.
+        ScreenLockCache::seed_for_test(&cache, false, Some((false, t0)));
+        assert_eq!(
+            screen_locked_if_cached_with(&cache, ttl, t0 + Duration::from_secs(10)),
+            None
+        );
+
+        // Fresh unlocked entry with observer installed hits strictly below TTL.
+        ScreenLockCache::seed_for_test(&cache, true, Some((false, t0)));
+        assert_eq!(screen_locked_if_cached_with(&cache, ttl, t0), Some(false));
+        assert_eq!(
+            screen_locked_if_cached_with(&cache, ttl, t0 + Duration::from_secs(10)),
+            Some(false)
+        );
+        assert_eq!(
+            screen_locked_if_cached_with(&cache, ttl, t0 + Duration::from_secs(59)),
+            Some(false)
+        );
+
+        // At or past TTL misses fail-closed.
+        assert_eq!(screen_locked_if_cached_with(&cache, ttl, t0 + ttl), None);
+        assert_eq!(
+            screen_locked_if_cached_with(&cache, ttl, t0 + ttl + Duration::from_secs(1)),
+            None
+        );
+
+        // A locked entry is never returned as cached (even if fresh with observer installed).
+        ScreenLockCache::seed_for_test(&cache, true, Some((true, t0)));
+        assert_eq!(
+            screen_locked_if_cached_with(&cache, ttl, t0 + Duration::from_secs(10)),
+            None
+        );
+
+        // Recording a live locked probe clears a prior unlocked entry so recovery probes live.
+        ScreenLockCache::seed_for_test(&cache, true, Some((false, t0)));
+        let generation = lock_screen_lock_cache(&cache).generation;
+        lock_screen_lock_cache(&cache).record_probe(generation, true, t0 + Duration::from_secs(5));
+        assert_eq!(
+            screen_locked_if_cached_with(&cache, ttl, t0 + Duration::from_secs(10)),
+            None
+        );
+
+        // Invalidation via the notification helper clears a fresh unlocked entry and bumps generation.
+        let _guard = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ScreenLockCache::seed_for_test(&cache, true, Some((false, t0)));
+        let gen_before = lock_screen_lock_cache(&cache).generation;
+        handle_screen_lock_invalidation_on(&cache);
+        assert_eq!(
+            lock_screen_lock_cache(&cache).generation,
+            gen_before.wrapping_add(1)
+        );
+        assert_eq!(
+            screen_locked_if_cached_with(&cache, ttl, t0 + Duration::from_secs(10)),
+            None
+        );
+
+        // Global invalidation entry point advances the shared cache generation.
+        let shared_before = lock_screen_lock_cache(screen_lock_cache()).generation;
+        handle_screen_lock_invalidation();
+        let shared_after = lock_screen_lock_cache(screen_lock_cache()).generation;
+        assert!(shared_after.wrapping_sub(shared_before) >= 1);
     }
 }
