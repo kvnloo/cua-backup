@@ -1582,7 +1582,10 @@ impl ToolRegistry {
         self.protected_resource_ownership.clone()
     }
 
-    async fn snapshot_running_pids(&self) -> Option<std::collections::BTreeSet<i64>> {
+    /// Return the pre-launch running-PID snapshot via the installed resolver,
+    /// falling back to `list_apps` only when no resolver was registered.
+    #[doc(hidden)]
+    pub async fn snapshot_running_pids(&self) -> Option<std::collections::BTreeSet<i64>> {
         if let Some(resolver) = self.running_pids_resolver.clone() {
             return tokio::task::spawn_blocking(move || resolver())
                 .await
@@ -8616,5 +8619,106 @@ mod app_identity_tests {
         registry.set_running_pids_resolver(Arc::new(|| None));
         assert_eq!(registry.snapshot_running_pids().await, None);
         assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn launch_app_ownership_with_running_pids_resolver_matches_preexisting_new_and_none() {
+        use std::collections::BTreeSet;
+        use std::sync::atomic::AtomicI64;
+        use std::time::Duration;
+
+        struct FakeLaunch {
+            pid: Arc<AtomicI64>,
+            def: super::ToolDef,
+        }
+
+        #[async_trait::async_trait]
+        impl super::Tool for FakeLaunch {
+            fn def(&self) -> &super::ToolDef {
+                &self.def
+            }
+            async fn invoke(&self, _args: Value) -> crate::protocol::ToolResult {
+                let pid = self.pid.load(Ordering::SeqCst);
+                crate::protocol::ToolResult::text("launched").with_structured(json!({
+                    "pid": pid,
+                    "bundle_id": "com.example.App",
+                    "name": "Example",
+                    "windows": [],
+                    "launch_state": {
+                        "requested": true,
+                        "process_running": true,
+                        "window_ready": false,
+                    }
+                }))
+            }
+        }
+
+        let (mut registry, _, asked) = registry();
+        let launched_pid = Arc::new(AtomicI64::new(100));
+        registry.register(Box::new(FakeLaunch {
+            pid: launched_pid.clone(),
+            def: super::ToolDef {
+                read_only: false,
+                idempotent: false,
+                ..def("launch_app")
+            },
+        }));
+        let ceiling = crate::session_authorization::SessionModeCeiling::for_trusted_sessions(
+            [crate::authorization::PermissionMode::Standard],
+            false,
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let context =
+            crate::session_authorization::SessionAuthorizationRegistry::with_ceiling(ceiling)
+                .compatibility_context(crate::authorization::PermissionMode::Standard, None)
+                .unwrap();
+        let owner_key = context.runtime_session_key("implicit-direct");
+
+        // Pre-existing PID (e.g. already-running reuse) is not newly marked driver-owned.
+        registry.set_running_pids_resolver(Arc::new(|| Some(BTreeSet::from([100]))));
+        let reused = registry
+            .invoke_with_context("launch_app", json!({}), context.clone())
+            .await;
+        assert_ne!(reused.is_error, Some(true), "{reused:?}");
+        assert!(!registry
+            .protected_resource_ownership()
+            .is_driver_owned_pid(&owner_key, 100));
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+        // Newly spawned PID absent from the pre-launch snapshot is marked driver-owned.
+        launched_pid.store(200, Ordering::SeqCst);
+        let cold = registry
+            .invoke_with_context("launch_app", json!({}), context.clone())
+            .await;
+        assert_ne!(cold.is_error, Some(true), "{cold:?}");
+        assert!(registry
+            .protected_resource_ownership()
+            .is_driver_owned_pid(&owner_key, 200));
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+        // Re-launching the already-owned PID preserves its existing ownership.
+        registry.set_running_pids_resolver(Arc::new(|| Some(BTreeSet::from([100, 200]))));
+        let relaunched = registry
+            .invoke_with_context("launch_app", json!({}), context.clone())
+            .await;
+        assert_ne!(relaunched.is_error, Some(true), "{relaunched:?}");
+        assert!(registry
+            .protected_resource_ownership()
+            .is_driver_owned_pid(&owner_key, 200));
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+        // Resolver failure (`None`) fails closed without falling back to `list_apps`.
+        launched_pid.store(300, Ordering::SeqCst);
+        registry.set_running_pids_resolver(Arc::new(|| None));
+        let failed_closed = registry
+            .invoke_with_context("launch_app", json!({}), context)
+            .await;
+        assert_ne!(failed_closed.is_error, Some(true), "{failed_closed:?}");
+        assert!(!registry
+            .protected_resource_ownership()
+            .is_driver_owned_pid(&owner_key, 300));
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
     }
 }

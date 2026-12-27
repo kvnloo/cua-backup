@@ -3440,6 +3440,10 @@ pub(crate) fn register_all_with_overlay_reason(
         host_bundle_id,
     ));
     registry.set_observations(state.snapshots.clone());
+    // Snapshot running PIDs directly from `proc_listallpids` so `launch_app`
+    // ownership tracking skips `list_apps` (and its `CGWindowListCopyWindowInfo`
+    // and installed-bundle scans). Fails closed (`None`) when empty.
+    registry.set_running_pids_resolver(Arc::new(crate::apps::running_pids_snapshot));
     cursor_overlay::tools::bind_sessions(registry, state.cursor_registry.clone());
     if cua_driver_core::tool::current_dispatch_runtime_scope().is_some() {
         let bindings = state.capture_bindings.clone();

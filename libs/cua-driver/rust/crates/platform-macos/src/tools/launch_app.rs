@@ -78,6 +78,9 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> Resul
 
     // Guard synchronous activations before LaunchServices reports the pid.
     let prior_frontmost = crate::key_focus_guard::KEY_FOCUS.prior();
+    let activation_cursor = prior_frontmost
+        .map(|_| crate::key_focus_guard::KEY_FOCUS.activation_cursor())
+        .unwrap_or(0);
     let finder_folder_handoff = response_bundle_id.as_deref().is_some_and(|bundle_id| {
         additional_arguments.is_empty()
             && env.is_empty()
@@ -106,19 +109,26 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> Resul
         || !env.is_empty()
         || creates_new_instance;
 
-    // Move the launch closure inputs into spawn_blocking. The
-    // blocking task returns (pid, app_info, windows). Suppression
-    // upgrade happens AFTER the blocking call returns (back on the
-    // async runtime), then we sleep holding the targeted lease.
+    // Move the launch closure inputs into spawn_blocking. The blocking task
+    // returns `(outcome, app_identity, windows, is_cold_chromium)`. Suppression
+    // upgrade happens AFTER the blocking call returns (back on the async
+    // runtime), handing quiet launches straight to the background watchdog.
+    let no_handoff = !slow_launch_path;
     let launch_result = cua_driver_core::desktop_state::spawn_blocking(move || {
-        let pid = if let Some(ref bid) = bundle_id {
-            if urls.is_empty()
-                && additional_arguments.is_empty()
-                && env.is_empty()
-                && !creates_new_instance
-            {
-                crate::apps::launch_app(bid)?
+        let outcome = if no_handoff {
+            if let Some(ref bid) = bundle_id {
+                crate::apps::launch_app_outcome(bid)?
             } else {
+                let located = located.expect("a name resolves before launch");
+                crate::apps::launch_located_outcome(located)?
+            }
+        } else {
+            let pre_pids = (!finder_folder_handoff && !creates_new_instance).then(|| {
+                crate::apps::all_pids()
+                    .into_iter()
+                    .collect::<std::collections::HashSet<i32>>()
+            });
+            let pid = if let Some(ref bid) = bundle_id {
                 crate::apps::launch_with_urls_by_bundle(
                     bid,
                     &urls,
@@ -126,16 +136,8 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> Resul
                     &env,
                     creates_new_instance,
                 )?
-            }
-        } else {
-            let located = located.expect("a name resolves before launch");
-            if urls.is_empty()
-                && additional_arguments.is_empty()
-                && env.is_empty()
-                && !creates_new_instance
-            {
-                crate::apps::launch_located(located)?
             } else {
+                let located = located.expect("a name resolves before launch");
                 crate::apps::launch_with_urls_located(
                     located,
                     &urls,
@@ -143,33 +145,55 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> Resul
                     &env,
                     creates_new_instance,
                 )?
+            };
+            let cold_launched = !finder_folder_handoff
+                && (creates_new_instance
+                    || pre_pids.is_none_or(|pids| pids.is_empty() || !pids.contains(&pid)));
+            crate::apps::nsworkspace::OpenOutcome {
+                pid,
+                reused_running: false,
+                cold_launched,
             }
         };
 
-        // Retry loop: LaunchServices returns before WindowServer has
-        // registered the new windows. Poll up to 5x100ms.
-        let windows = resolve_windows_for_pid(pid);
+        let pid = outcome.pid;
+        let windows = resolve_windows_for_pid(pid, outcome.reused_running);
+        let app_identity = crate::apps::app_identity_for_pid(pid);
+        let is_cold_chromium = !outcome.reused_running
+            && outcome.cold_launched
+            && !finder_folder_handoff
+            && crate::apps::bundles_chromium_runtime(pid);
 
-        let app_info: Option<crate::apps::AppInfo> = {
-            let apps = crate::apps::list_running_apps();
-            apps.into_iter().find(|a| a.pid == pid)
-        };
-
-        Ok::<_, anyhow::Error>((pid, app_info, windows))
+        Ok::<_, anyhow::Error>((outcome, app_identity, windows, is_cold_chromium))
     })
     .await;
 
     let self_activation_suppressed = match (&launch_result, prior_frontmost) {
-        (Ok(Ok((pid, _, _))), Some(prior)) if *pid != prior && watch.is_armed() => {
-            Some(protect_launch(*pid, prior, watch, wildcard_lease, slow_launch_path).await)
+        (Ok(Ok((outcome, _, _, is_cold_chromium))), Some(prior))
+            if outcome.pid != prior && watch.is_armed() =>
+        {
+            Some(
+                protect_launch(
+                    outcome.pid,
+                    prior,
+                    watch,
+                    wildcard_lease,
+                    slow_launch_path,
+                    outcome.reused_running,
+                    *is_cold_chromium,
+                    activation_cursor,
+                )
+                .await,
+            )
         }
         _ => None,
     };
 
     match launch_result {
-        Ok(Ok((pid, app_info, windows))) => {
+        Ok(Ok((outcome, app_identity, windows, _))) => {
+            let pid = outcome.pid;
             let (app_name, bid) = response_identity(
-                app_info.as_ref(),
+                app_identity.as_ref(),
                 response_bundle_id.as_deref(),
                 response_requested_name.as_deref(),
             );
@@ -275,12 +299,98 @@ fn protected_host_launch_refusal() -> Refusal {
 
 // ── Blocking helpers ──────────────────────────────────────────────────────────
 
+const FAST_SUPPRESS_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+const SLOW_SUPPRESS_WAIT: std::time::Duration = std::time::Duration::from_millis(2500);
+const FAST_WATCHDOG_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+const REUSED_WATCHDOG_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
+const SLOW_WATCHDOG_LIMIT: std::time::Duration = std::time::Duration::from_secs(8);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LaunchProtectionInput {
+    reused_running: bool,
+    slow: bool,
+    is_frontmost: bool,
+    saw_activation: bool,
+    is_cold_chromium: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LaunchProtectionPlan {
+    sync_wait: std::time::Duration,
+    run_restore_loop: bool,
+    spawn_watchdog: bool,
+    watchdog_limit: std::time::Duration,
+}
+
+fn launch_protection_plan(input: LaunchProtectionInput) -> LaunchProtectionPlan {
+    let is_cold_chromium = !input.reused_running && input.is_cold_chromium;
+    if input.is_frontmost || input.saw_activation || is_cold_chromium {
+        return LaunchProtectionPlan {
+            sync_wait: if input.slow {
+                SLOW_SUPPRESS_WAIT
+            } else {
+                FAST_SUPPRESS_WAIT
+            },
+            run_restore_loop: true,
+            spawn_watchdog: input.slow,
+            watchdog_limit: SLOW_WATCHDOG_LIMIT,
+        };
+    }
+    LaunchProtectionPlan {
+        sync_wait: std::time::Duration::ZERO,
+        run_restore_loop: false,
+        spawn_watchdog: true,
+        watchdog_limit: if input.slow {
+            SLOW_WATCHDOG_LIMIT
+        } else if input.reused_running {
+            REUSED_WATCHDOG_LIMIT
+        } else {
+            FAST_WATCHDOG_LIMIT
+        },
+    }
+}
+
+async fn protect_launch_with<SleepFut, RestoreFut, Lease>(
+    plan: LaunchProtectionPlan,
+    watch: &cua_driver_core::desktop_state::UndoWatch,
+    post_lease: Option<Lease>,
+    sleep_for: impl FnOnce(std::time::Duration) -> SleepFut,
+    restore_and_check: impl FnOnce() -> RestoreFut,
+    spawn_watchdog: impl FnOnce(std::time::Duration, Option<Lease>),
+) -> bool
+where
+    SleepFut: std::future::Future<Output = ()>,
+    RestoreFut: std::future::Future<Output = bool>,
+{
+    if plan.run_restore_loop {
+        if !plan.sync_wait.is_zero() {
+            sleep_for(plan.sync_wait).await;
+        }
+        drop(post_lease);
+        let suppressed = restore_and_check().await;
+        if plan.spawn_watchdog && watch.is_armed() {
+            spawn_watchdog(plan.watchdog_limit, None);
+        }
+        return suppressed;
+    }
+    if plan.spawn_watchdog && watch.is_armed() {
+        spawn_watchdog(plan.watchdog_limit, post_lease);
+    } else {
+        drop(post_lease);
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn protect_launch(
     pid: i32,
     prior: i32,
     watch: cua_driver_core::desktop_state::UndoWatch,
     wildcard: Option<crate::focus::undo::SuppressionLease>,
     slow: bool,
+    reused_running: bool,
+    is_cold_chromium: bool,
+    activation_cursor: u64,
 ) -> bool {
     use std::time::Duration;
     // Overlap the leases so no notification slips between them.
@@ -292,70 +402,108 @@ async fn protect_launch(
         watch.clone(),
     );
     drop(wildcard);
-    // Electron may raise again 700–2000 ms after an open-file event.
-    tokio::time::sleep(Duration::from_millis(if slow { 2500 } else { 500 })).await;
-    drop(lease);
-    for _ in 0..5 {
-        if !watch.is_armed()
-            || crate::apps::frontmost_pid_fresh() != Some(pid)
-            || !watch.may_undo(crate::hid_activity::user_switched_recently)
-        {
-            break;
-        }
-        crate::apps::reactivate_app(prior);
-        // Until the front moved back; the focus change wakes the read.
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
-        loop {
-            let before = desktop().snapshot();
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if left.is_zero() || crate::apps::frontmost_pid_fresh() != Some(pid) {
-                break;
+    let saw_activation =
+        crate::key_focus_guard::KEY_FOCUS.saw_activation_since(pid, activation_cursor);
+    let is_frontmost = crate::apps::frontmost_pid_fresh() == Some(pid);
+    let plan = launch_protection_plan(LaunchProtectionInput {
+        reused_running,
+        slow,
+        is_frontmost,
+        saw_activation,
+        is_cold_chromium,
+    });
+    protect_launch_with(
+        plan,
+        &watch,
+        lease,
+        // Electron may raise again 700–2000 ms after an open-file event.
+        tokio::time::sleep,
+        || async {
+            for _ in 0..5 {
+                if !watch.is_armed()
+                    || crate::apps::frontmost_pid_fresh() != Some(pid)
+                    || !watch.may_undo(crate::hid_activity::user_switched_recently)
+                {
+                    break;
+                }
+                crate::apps::reactivate_app(prior);
+                // Until the front moved back; the focus change wakes the read.
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+                loop {
+                    let before = desktop().snapshot();
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if left.is_zero() || crate::apps::frontmost_pid_fresh() != Some(pid) {
+                        break;
+                    }
+                    let tick = left.min(Duration::from_millis(50));
+                    desktop().changed_since(before, tick).await;
+                }
             }
-            let tick = left.min(Duration::from_millis(50));
-            desktop().changed_since(before, tick).await;
-        }
-    }
-    let suppressed = crate::apps::frontmost_pid_fresh() != Some(pid);
-    if slow && watch.is_armed() {
-        tokio::spawn(async move {
-            let _lease = crate::key_focus_guard::KEY_FOCUS.suppress(
+            crate::apps::frontmost_pid_fresh() != Some(pid)
+        },
+        |limit, handoff_lease| {
+            let watchdog_watch = watch.clone();
+            // Overlap the watchdog lease with any handed-off post-launch lease
+            // so late activations cannot slip through the transition.
+            let watchdog_lease = crate::key_focus_guard::KEY_FOCUS.suppress(
                 Some(pid),
                 None,
                 prior,
                 "launch_app.watchdog",
-                watch.clone(),
+                watchdog_watch.clone(),
             );
-            let period = Duration::from_millis(250);
-            watch
-                .watch_launch(
-                    period,
-                    period,
-                    Duration::from_secs(8),
-                    || crate::apps::frontmost_pid_fresh() == Some(pid),
-                    crate::hid_activity::user_switched_recently,
-                    || {
-                        crate::apps::reactivate_app(prior);
-                        false
-                    },
-                )
-                .await;
-        });
-    }
-    suppressed
+            drop(handoff_lease);
+            tokio::spawn(async move {
+                let _lease = watchdog_lease;
+                let period = Duration::from_millis(250);
+                watchdog_watch
+                    .watch_launch(
+                        period,
+                        period,
+                        limit,
+                        || crate::apps::frontmost_pid_fresh() == Some(pid),
+                        crate::hid_activity::user_switched_recently,
+                        || {
+                            crate::apps::reactivate_app(prior);
+                            false
+                        },
+                    )
+                    .await;
+            });
+        },
+    )
+    .await
 }
 
-fn resolve_windows_for_pid(pid: i32) -> Vec<crate::windows::WindowInfo> {
+fn snapshot_launch_windows(pid: i32) -> Vec<crate::windows::WindowInfo> {
+    let mut found = crate::windows::pid_windows_with_space_snapshot(pid, false).windows;
+    found.retain(|w| w.bounds.width > 1.0 && w.bounds.height > 1.0);
+    crate::windows::prefer_layer0(&mut found);
+    rank_launch_windows(&mut found);
+    found
+}
+
+fn resolve_windows_for_pid_with(
+    reused_running: bool,
+    mut snapshot: impl FnMut() -> Vec<crate::windows::WindowInfo>,
+) -> Vec<crate::windows::WindowInfo> {
+    if reused_running {
+        return snapshot();
+    }
     use std::time::Duration;
+    // Retry loop: LaunchServices returns before WindowServer has registered
+    // the new windows. Poll up to 5x100ms.
     let deadline = std::time::Instant::now() + Duration::from_millis(400);
-    let listed = desktop().poll(deadline, Duration::from_millis(100), || {
-        let mut found = crate::windows::pid_windows_with_space_snapshot(pid, false).windows;
-        found.retain(|w| w.bounds.width > 1.0 && w.bounds.height > 1.0);
-        crate::windows::prefer_layer0(&mut found);
-        (!found.is_empty()).then_some(found)
-    });
-    let mut windows = listed.unwrap_or_default();
-    rank_launch_windows(&mut windows);
-    windows
+    desktop()
+        .poll(deadline, Duration::from_millis(100), || {
+            let found = snapshot();
+            (!found.is_empty()).then_some(found)
+        })
+        .unwrap_or_default()
+}
+
+fn resolve_windows_for_pid(pid: i32, reused_running: bool) -> Vec<crate::windows::WindowInfo> {
+    resolve_windows_for_pid_with(reused_running, || snapshot_launch_windows(pid))
 }
 
 fn rank_launch_windows(windows: &mut [crate::windows::WindowInfo]) {
@@ -389,19 +537,19 @@ fn launch_state(requested: bool, process_running: bool, window_ready: bool) -> s
 }
 
 fn response_identity(
-    app_info: Option<&crate::apps::AppInfo>,
+    app_identity: Option<&crate::apps::PidIdentity>,
     requested_bundle_id: Option<&str>,
     requested_name: Option<&str>,
 ) -> (String, String) {
-    let bundle_id = app_info
+    let bundle_id = app_identity
         .and_then(|app| app.bundle_id.as_deref())
         .filter(|value| !value.is_empty())
         .or(requested_bundle_id)
         .unwrap_or("?")
         .to_owned();
 
-    let name = app_info
-        .map(|app| app.name.as_str())
+    let name = app_identity
+        .and_then(|app| app.name.as_deref())
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| requested_app_name(requested_name, requested_bundle_id));
@@ -828,5 +976,319 @@ mod tests {
             result.structured_content.as_ref().unwrap()["error"],
             "PROTECTED_HOST_ENTRYPOINT"
         );
+    }
+
+    #[test]
+    fn launch_protection_plan_skips_sync_wait_only_when_quiet_and_not_cold_chromium() {
+        use super::{
+            launch_protection_plan, LaunchProtectionInput, LaunchProtectionPlan,
+            FAST_SUPPRESS_WAIT, FAST_WATCHDOG_LIMIT, REUSED_WATCHDOG_LIMIT, SLOW_SUPPRESS_WAIT,
+            SLOW_WATCHDOG_LIMIT,
+        };
+        use std::time::Duration;
+
+        // Already-running reuse without activation skips sleep and hands off to watchdog.
+        assert_eq!(
+            launch_protection_plan(LaunchProtectionInput {
+                reused_running: true,
+                slow: false,
+                is_frontmost: false,
+                saw_activation: false,
+                is_cold_chromium: false,
+            }),
+            LaunchProtectionPlan {
+                sync_wait: Duration::ZERO,
+                run_restore_loop: false,
+                spawn_watchdog: true,
+                watchdog_limit: REUSED_WATCHDOG_LIMIT,
+            }
+        );
+
+        // Even if is_cold_chromium were set alongside reused_running, reuse does not sleep.
+        assert_eq!(
+            launch_protection_plan(LaunchProtectionInput {
+                reused_running: true,
+                slow: false,
+                is_frontmost: false,
+                saw_activation: false,
+                is_cold_chromium: true,
+            })
+            .sync_wait,
+            Duration::ZERO
+        );
+
+        // Clean cold non-Chromium launch skips 500 ms sleep and spawns background watchdog.
+        assert_eq!(
+            launch_protection_plan(LaunchProtectionInput {
+                reused_running: false,
+                slow: false,
+                is_frontmost: false,
+                saw_activation: false,
+                is_cold_chromium: false,
+            }),
+            LaunchProtectionPlan {
+                sync_wait: Duration::ZERO,
+                run_restore_loop: false,
+                spawn_watchdog: true,
+                watchdog_limit: FAST_WATCHDOG_LIMIT,
+            }
+        );
+
+        // Clean slow/Finder folder handoff skips 2500 ms sleep and spawns 8 s watchdog.
+        assert_eq!(
+            launch_protection_plan(LaunchProtectionInput {
+                reused_running: false,
+                slow: true,
+                is_frontmost: false,
+                saw_activation: false,
+                is_cold_chromium: false,
+            }),
+            LaunchProtectionPlan {
+                sync_wait: Duration::ZERO,
+                run_restore_loop: false,
+                spawn_watchdog: true,
+                watchdog_limit: SLOW_WATCHDOG_LIMIT,
+            }
+        );
+
+        // Observed activation preserves sync suppression window (fast and slow).
+        assert_eq!(
+            launch_protection_plan(LaunchProtectionInput {
+                reused_running: false,
+                slow: false,
+                is_frontmost: false,
+                saw_activation: true,
+                is_cold_chromium: false,
+            }),
+            LaunchProtectionPlan {
+                sync_wait: FAST_SUPPRESS_WAIT,
+                run_restore_loop: true,
+                spawn_watchdog: false,
+                watchdog_limit: SLOW_WATCHDOG_LIMIT,
+            }
+        );
+        assert_eq!(
+            launch_protection_plan(LaunchProtectionInput {
+                reused_running: false,
+                slow: true,
+                is_frontmost: true,
+                saw_activation: false,
+                is_cold_chromium: false,
+            }),
+            LaunchProtectionPlan {
+                sync_wait: SLOW_SUPPRESS_WAIT,
+                run_restore_loop: true,
+                spawn_watchdog: true,
+                watchdog_limit: SLOW_WATCHDOG_LIMIT,
+            }
+        );
+
+        // Cold Chromium/Electron launch keeps sync suppression even without activation.
+        assert_eq!(
+            launch_protection_plan(LaunchProtectionInput {
+                reused_running: false,
+                slow: false,
+                is_frontmost: false,
+                saw_activation: false,
+                is_cold_chromium: true,
+            }),
+            LaunchProtectionPlan {
+                sync_wait: FAST_SUPPRESS_WAIT,
+                run_restore_loop: true,
+                spawn_watchdog: false,
+                watchdog_limit: SLOW_WATCHDOG_LIMIT,
+            }
+        );
+        assert_eq!(
+            launch_protection_plan(LaunchProtectionInput {
+                reused_running: false,
+                slow: true,
+                is_frontmost: false,
+                saw_activation: false,
+                is_cold_chromium: true,
+            }),
+            LaunchProtectionPlan {
+                sync_wait: SLOW_SUPPRESS_WAIT,
+                run_restore_loop: true,
+                spawn_watchdog: true,
+                watchdog_limit: SLOW_WATCHDOG_LIMIT,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn protect_launch_with_skips_sleep_and_hands_lease_to_watchdog_when_quiet() {
+        use super::{
+            launch_protection_plan, protect_launch_with, LaunchProtectionInput, SLOW_SUPPRESS_WAIT,
+            SLOW_WATCHDOG_LIMIT,
+        };
+        use cua_driver_core::desktop_state::{DesktopState, UndoWatch};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let desktop: &'static DesktopState = Box::leak(Box::default());
+        let watch = UndoWatch::arm_on(|| desktop);
+        let plan = launch_protection_plan(LaunchProtectionInput {
+            reused_running: false,
+            slow: true,
+            is_frontmost: false,
+            saw_activation: false,
+            is_cold_chromium: false,
+        });
+        let started = Instant::now();
+        let slept = Arc::new(AtomicBool::new(false));
+        let restored = Arc::new(AtomicBool::new(false));
+        let mut watchdog = None;
+        let suppressed = protect_launch_with(
+            plan,
+            &watch,
+            Some("post-lease"),
+            |_| {
+                slept.store(true, Ordering::SeqCst);
+                async {}
+            },
+            || {
+                restored.store(true, Ordering::SeqCst);
+                async { false }
+            },
+            |limit, lease| watchdog = Some((limit, lease)),
+        )
+        .await;
+        assert!(suppressed);
+        assert!(!slept.load(Ordering::SeqCst));
+        assert!(!restored.load(Ordering::SeqCst));
+        assert_eq!(watchdog, Some((SLOW_WATCHDOG_LIMIT, Some("post-lease"))));
+        assert!(started.elapsed() < Duration::from_millis(200));
+
+        // When disarmed, no watchdog is spawned.
+        let disarmed = UndoWatch::arm_on(|| desktop);
+        disarmed.leave();
+        let mut spawned_when_disarmed = false;
+        let _ = protect_launch_with(
+            plan,
+            &disarmed,
+            Some("post-lease"),
+            |_| async {},
+            || async { true },
+            |_, _| spawned_when_disarmed = true,
+        )
+        .await;
+        assert!(!spawned_when_disarmed);
+
+        // When activation occurred, sync wait duration and restore loop run.
+        let active_plan = launch_protection_plan(LaunchProtectionInput {
+            reused_running: false,
+            slow: true,
+            is_frontmost: true,
+            saw_activation: true,
+            is_cold_chromium: false,
+        });
+        let mut observed_wait = None;
+        let mut restore_ran = false;
+        let mut active_watchdog = None;
+        let suppressed = protect_launch_with(
+            active_plan,
+            &watch,
+            Some("post-lease"),
+            |dur| {
+                observed_wait = Some(dur);
+                async {}
+            },
+            || {
+                restore_ran = true;
+                async { true }
+            },
+            |limit, lease| active_watchdog = Some((limit, lease)),
+        )
+        .await;
+        assert!(suppressed);
+        assert_eq!(observed_wait, Some(SLOW_SUPPRESS_WAIT));
+        assert!(restore_ran);
+        assert_eq!(active_watchdog, Some((SLOW_WATCHDOG_LIMIT, None)));
+    }
+
+    #[test]
+    fn resolve_windows_for_pid_takes_single_snapshot_when_reused() {
+        let mut calls = 0;
+        let reused_empty = super::resolve_windows_for_pid_with(true, || {
+            calls += 1;
+            Vec::new()
+        });
+        assert!(reused_empty.is_empty());
+        assert_eq!(calls, 1);
+
+        let mut poll_calls = 0;
+        let launched = super::resolve_windows_for_pid_with(false, || {
+            poll_calls += 1;
+            if poll_calls < 2 {
+                Vec::new()
+            } else {
+                vec![window(7, "Ready", 400.0, 300.0)]
+            }
+        });
+        assert_eq!(launched.len(), 1);
+        assert_eq!(poll_calls, 2);
+    }
+
+    #[test]
+    fn response_identity_prefers_single_pid_identity_over_requested_fallback() {
+        let id = crate::apps::PidIdentity {
+            name: Some("Safari Technology Preview".to_owned()),
+            bundle_id: Some("com.apple.SafariTechnologyPreview".to_owned()),
+        };
+        assert_eq!(
+            response_identity(Some(&id), Some("com.apple.Safari"), Some("Safari")),
+            (
+                "Safari Technology Preview".to_owned(),
+                "com.apple.SafariTechnologyPreview".to_owned(),
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn macos_registry_snapshot_running_pids_bypasses_list_apps() {
+        use cua_driver_core::protocol::ToolResult;
+        use cua_driver_core::tool::ToolDef;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct CountingListApps {
+            calls: Arc<AtomicUsize>,
+            def: ToolDef,
+        }
+
+        #[async_trait::async_trait]
+        impl Tool for CountingListApps {
+            fn def(&self) -> &ToolDef {
+                &self.def
+            }
+            async fn invoke(&self, _args: serde_json::Value) -> ToolResult {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                ToolResult::error("list_apps must not be called by snapshot_running_pids")
+            }
+        }
+
+        let mut registry = crate::register_tools();
+        let list_apps_calls = Arc::new(AtomicUsize::new(0));
+        registry.register(Box::new(CountingListApps {
+            calls: list_apps_calls.clone(),
+            def: ToolDef {
+                name: "list_apps".to_owned(),
+                description: "test".to_owned(),
+                input_schema: json!({"type": "object"}),
+                read_only: true,
+                destructive: false,
+                idempotent: true,
+                open_world: false,
+            },
+        }));
+
+        let snapshot = registry
+            .snapshot_running_pids()
+            .await
+            .expect("macOS running_pids_resolver should return kernel PIDs");
+        assert!(snapshot.contains(&(std::process::id() as i64)));
+        assert_eq!(list_apps_calls.load(Ordering::SeqCst), 0);
     }
 }
