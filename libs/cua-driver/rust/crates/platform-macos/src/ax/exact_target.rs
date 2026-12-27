@@ -857,6 +857,226 @@ pub(crate) fn probe_focused_element_in_window(
     (in_window, element_window)
 }
 
+/// Outcome of reading an application's `AXFocusedUIElement` without collapsing
+/// IPC failures into authoritative absence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FocusedProbe<E = Ax> {
+    /// The application authoritatively reported no focused element
+    /// (`kAXErrorNoValue`, `kAXErrorAttributeUnsupported`, or `kAXErrorSuccess`
+    /// with `NULL`). Safe to cache as `None`.
+    Absent,
+    /// The application returned a focused AX element.
+    Element(E),
+    /// The read failed immediately with a non-absent `AXError` (or returned a
+    /// non-element value) without waiting out the messaging timeout or
+    /// exhausting the shared deadline. Callers must not seed `None` into
+    /// intra-request focus caches from this outcome.
+    Unresolved,
+}
+
+/// Classify a raw `AXFocusedUIElement` read using its `AXError`, elapsed wait,
+/// applied messaging timeout, deadline, and cancel flag.
+pub(crate) fn classify_focused_attr_read<E>(
+    read: Result<Option<E>, AXError>,
+    waited: Duration,
+    applied_timeout_s: f32,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+    now: Instant,
+) -> Result<FocusedProbe<E>, AxIpcStop> {
+    match read {
+        Ok(Some(element)) => Ok(FocusedProbe::Element(element)),
+        Ok(None) => {
+            if cancelled_or_expired(cancel, deadline, now) {
+                Err(AxIpcStop::Timeout)
+            } else {
+                Ok(FocusedProbe::Absent)
+            }
+        }
+        Err(error) if super::bindings::is_absent_value_error(error) => Ok(FocusedProbe::Absent),
+        Err(error) => {
+            if let Some(stop) = classify_ipc_error(error, waited, applied_timeout_s, deadline, now)
+            {
+                Err(stop)
+            } else if cancelled_or_expired(cancel, deadline, now) {
+                Err(AxIpcStop::Timeout)
+            } else {
+                Ok(FocusedProbe::Unresolved)
+            }
+        }
+    }
+}
+
+/// Deadline-clamped, `AXError`-preserving read of `pid`'s `AXFocusedUIElement`.
+pub(crate) fn probe_focused_element_of_pid_within(
+    pid: i32,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<FocusedProbe<Ax>, AxIpcStop> {
+    if cancelled_or_expired(cancel, deadline, Instant::now()) {
+        return Err(AxIpcStop::Timeout);
+    }
+    let Some(app) = (pid > 0).then(|| Ax::app(pid)).flatten() else {
+        return Ok(FocusedProbe::Unresolved);
+    };
+    let _reset = deadline.map(|_| ElementTimeoutReset::new(&app));
+    let applied = unsafe { check_and_clamp_element(*app, deadline, cancel)? };
+    let started = Instant::now();
+    let read = match unsafe { read_attr(*app, "AXFocusedUIElement") } {
+        Ok(Some(value)) => match unsafe { element_of(&value) } {
+            Some(element) => Ok(Some(element)),
+            None => return Ok(FocusedProbe::Unresolved),
+        },
+        Ok(None) => Ok(None),
+        Err(error) => Err(error),
+    };
+    classify_focused_attr_read(
+        read,
+        started.elapsed(),
+        applied,
+        deadline,
+        cancel,
+        Instant::now(),
+    )
+}
+
+/// Read `element`'s `AXRole` clamped to `deadline` and respecting `cancel`.
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) unsafe fn read_role_within(
+    element: AXUIElementRef,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<String>, AxIpcStop> {
+    let _reset = deadline.map(|_| RawTimeoutReset::new(element));
+    let applied = check_and_clamp_element(element, deadline, cancel)?;
+    let started = Instant::now();
+    match super::bindings::read_optional_attr(element, "AXRole") {
+        Ok(value) => Ok(value.as_ref().and_then(super::bindings::string_of)),
+        Err(error) => {
+            if let Some(stop) =
+                classify_ipc_error(error, started.elapsed(), applied, deadline, Instant::now())
+            {
+                Err(stop)
+            } else if cancelled_or_expired(cancel, deadline, Instant::now()) {
+                Err(AxIpcStop::Timeout)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Read `window`'s `CGWindowID` via `_AXUIElementGetWindow`, clamped to
+/// `deadline` and returning `Err(AxIpcStop)` on expiry, cancellation, or timeout.
+///
+/// # Safety
+///
+/// `window` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) unsafe fn window_id_checked_within(
+    window: AXUIElementRef,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<u32>, AxIpcStop> {
+    let _reset = deadline.map(|_| RawTimeoutReset::new(window));
+    let applied = check_and_clamp_element(window, deadline, cancel)?;
+    let started = Instant::now();
+    match ax_get_window_id_checked(window) {
+        Ok(id) => Ok(id),
+        Err(error) => {
+            if let Some(stop) =
+                classify_ipc_error(error, started.elapsed(), applied, deadline, Instant::now())
+            {
+                Err(stop)
+            } else if cancelled_or_expired(cancel, deadline, Instant::now()) {
+                Err(AxIpcStop::Timeout)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Resolve `window`'s owning [`AxWindowId`], clamped to `deadline` and
+/// restoring `window`'s timeout on return.
+///
+/// # Safety
+///
+/// `window` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) unsafe fn owning_window_id_within(
+    window: AXUIElementRef,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<AxWindowId>, AxIpcStop> {
+    let _reset = deadline.map(|_| RawTimeoutReset::new(window));
+    let applied = check_and_clamp_element(window, deadline, cancel)?;
+    let id = if deadline.is_some() {
+        owning_window_id_with_timeout(window, applied)
+    } else {
+        owning_window_id(window)
+    };
+    if id.is_none() && cancelled_or_expired(cancel, deadline, Instant::now()) {
+        return Err(AxIpcStop::Timeout);
+    }
+    Ok(id)
+}
+
+/// Whether `window` has a direct `AXSheet` child, clamping `AXChildren` and
+/// each child's `AXRole` read to `deadline` and propagating [`AxIpcStop`] on
+/// cancellation, expiry, or waited-out timeouts instead of swallowing errors.
+///
+/// # Safety
+///
+/// `window` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) unsafe fn window_has_sheet_child_within(
+    window: AXUIElementRef,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<bool, AxIpcStop> {
+    let _reset = deadline.map(|_| RawTimeoutReset::new(window));
+    let applied = check_and_clamp_element(window, deadline, cancel)?;
+    let started = Instant::now();
+    let children = match copy_children_checked(window) {
+        Ok(children) => children,
+        Err(error) => {
+            if let Some(stop) =
+                classify_ipc_error(error, started.elapsed(), applied, deadline, Instant::now())
+            {
+                return Err(stop);
+            }
+            if cancelled_or_expired(cancel, deadline, Instant::now()) {
+                return Err(AxIpcStop::Timeout);
+            }
+            return Ok(false);
+        }
+    };
+    for child in children {
+        if read_role_within(*child, deadline, cancel)?.as_deref() == Some("AXSheet") {
+            return Ok(true);
+        }
+    }
+    if cancelled_or_expired(cancel, deadline, Instant::now()) {
+        return Err(AxIpcStop::Timeout);
+    }
+    Ok(false)
+}
+
+/// Crate-internal wrapper over `nearest_window_ancestor_within` for bounded
+/// sheet ancestry checks.
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) unsafe fn nearest_window_ancestor_bounded(
+    element: AXUIElementRef,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<AxWindowId>, AxIpcStop> {
+    nearest_window_ancestor_within(element, deadline, cancel)
+}
+
 /// The process's focused AX element, but only when it provably belongs to the
 /// requested window. Returns an owned [`Ax`] wrapper that releases the element
 /// on drop.
@@ -2043,6 +2263,7 @@ pub(crate) struct GatheredBackgroundFacts {
     pub(crate) facts: BackgroundTargetFacts,
     pub(crate) window: Option<crate::windows::WindowDescription>,
     pub(crate) focused_window: Option<AxWindowId>,
+    pub(crate) ax_target_exact: bool,
     pub(crate) window_from_cache: bool,
     pub(crate) ipc_stop: Option<AxIpcStop>,
     pub(crate) lock_probe_timed_out: bool,
@@ -2151,6 +2372,7 @@ pub(crate) fn gather_background_facts_with_window_and_cache_within(
                 outcome.ax,
                 (
                     outcome.focused_window,
+                    outcome.ax_target_exact,
                     outcome.ipc_stop,
                     outcome.lock_probe_timed_out,
                     outcome.ax_ms,
@@ -2179,11 +2401,12 @@ pub(crate) fn gather_background_facts_with_window_and_cache_within(
             describe_window(window_id)
         },
     );
-    let (focused_window, ipc_stop, lock_probe_timed_out, ax_ms, lock_ms) = meta;
+    let (focused_window, ax_target_exact, ipc_stop, lock_probe_timed_out, ax_ms, lock_ms) = meta;
     GatheredBackgroundFacts {
         facts: assemble_background_facts(pid, described.as_ref(), ax),
         window: described,
         focused_window,
+        ax_target_exact,
         window_from_cache,
         ipc_stop,
         lock_probe_timed_out,

@@ -1377,6 +1377,39 @@ fn decide_background_window_with_bounds(
     phase: Option<Arc<std::sync::atomic::AtomicU8>>,
     saw_unresponsive: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<BackgroundGateOutcome, BackgroundGateRefusal> {
+    decide_background_window_with_bounds_exact(
+        pid,
+        window_id,
+        element_ptr,
+        action,
+        locked_input,
+        initial_window,
+        initial_ax,
+        allow_cached_window,
+        budget_anchor,
+        cancel,
+        phase,
+        saw_unresponsive,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decide_background_window_with_bounds_exact(
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    action: cua_driver_core::background_input::BackgroundAction,
+    locked_input: bool,
+    initial_window: Option<crate::windows::WindowDescription>,
+    initial_ax: Option<PreGatheredAx>,
+    allow_cached_window: bool,
+    budget_anchor: Option<std::time::Instant>,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    phase: Option<Arc<std::sync::atomic::AtomicU8>>,
+    saw_unresponsive: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ax_target_exact_out: Option<&mut bool>,
+) -> Result<BackgroundGateOutcome, BackgroundGateRefusal> {
     use cua_driver_core::background_input::{BackgroundInputDecision, ExactWindowTarget};
     use std::sync::atomic::{AtomicBool, Ordering};
     let target = ExactWindowTarget { pid, window_id };
@@ -1431,19 +1464,24 @@ fn decide_background_window_with_bounds(
         source.last_ipc_stop,
     );
     match decision {
-        BackgroundInputDecision::Execute { .. } => Ok(BackgroundGateOutcome {
-            under_lock,
-            retried: report.gathers > 1,
-            gathers: report.gathers,
-            window: source.last_window.take(),
-            focused_window: source.last_focused_window.take(),
-            gate_epoch: source.last_epoch,
-            gate_windows_epoch: source.last_windows_epoch,
-            facts,
-            ax_ms: source.total_ax_ms,
-            lock_ms: source.total_lock_ms,
-            stop,
-        }),
+        BackgroundInputDecision::Execute { .. } => {
+            if let Some(slot) = ax_target_exact_out {
+                *slot = source.last_ax_target_exact;
+            }
+            Ok(BackgroundGateOutcome {
+                under_lock,
+                retried: report.gathers > 1,
+                gathers: report.gathers,
+                window: source.last_window.take(),
+                focused_window: source.last_focused_window.take(),
+                gate_epoch: source.last_epoch,
+                gate_windows_epoch: source.last_windows_epoch,
+                facts,
+                ax_ms: source.total_ax_ms,
+                lock_ms: source.total_lock_ms,
+                stop,
+            })
+        }
         BackgroundInputDecision::Refuse(refusal) => Err(BackgroundGateRefusal {
             target,
             refusal,
@@ -1624,6 +1662,7 @@ pub(crate) struct LiveFactSource {
     allow_cached_window: bool,
     last_window: Option<crate::windows::WindowDescription>,
     last_focused_window: Option<crate::ax::exact_target::AxWindowId>,
+    last_ax_target_exact: bool,
     last_window_from_cache: bool,
     last_lock_probe_timed_out: bool,
     last_ipc_stop: Option<crate::ax::responsiveness::AxIpcStop>,
@@ -1656,6 +1695,7 @@ impl LiveFactSource {
             allow_cached_window: false,
             last_window: None,
             last_focused_window: None,
+            last_ax_target_exact: false,
             last_window_from_cache: false,
             last_lock_probe_timed_out: false,
             last_ipc_stop: None,
@@ -1772,6 +1812,7 @@ impl cua_driver_core::background_retry::FactSource for LiveFactSource {
             );
             self.last_window = window;
             self.last_focused_window = pre.focused_window;
+            self.last_ax_target_exact = false;
             self.last_window_from_cache = window_from_cache;
             self.last_lock_probe_timed_out = pre.lock_probe_timed_out;
             self.last_ipc_stop = pre.ipc_stop;
@@ -1835,6 +1876,7 @@ impl cua_driver_core::background_retry::FactSource for LiveFactSource {
             );
         self.last_window = gathered.window;
         self.last_focused_window = gathered.focused_window;
+        self.last_ax_target_exact = gathered.ax_target_exact;
         self.last_window_from_cache = gathered.window_from_cache;
         self.last_lock_probe_timed_out = gathered.lock_probe_timed_out;
         self.last_ipc_stop = gathered.ipc_stop;
@@ -2351,6 +2393,36 @@ async fn gate_background_window_inner(
     budget_anchor: Option<std::time::Instant>,
     telemetry: Option<&mut GateTelemetry>,
 ) -> Result<Result<BackgroundGateOutcome, BackgroundGateRefusal>, Refusal> {
+    gate_background_window_inner_with_exact(
+        pid,
+        window_id,
+        element_ptr,
+        action,
+        locked_input,
+        initial_window,
+        initial_ax,
+        allow_cached_window,
+        budget_anchor,
+        telemetry,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn gate_background_window_inner_with_exact(
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    action: cua_driver_core::background_input::BackgroundAction,
+    locked_input: bool,
+    initial_window: Option<crate::windows::WindowDescription>,
+    initial_ax: Option<PreGatheredAx>,
+    allow_cached_window: bool,
+    budget_anchor: Option<std::time::Instant>,
+    telemetry: Option<&mut GateTelemetry>,
+    ax_target_exact: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<Result<BackgroundGateOutcome, BackgroundGateRefusal>, Refusal> {
     let needs_competing_keyboard = action_counts_competing_keyboard(action);
     let initial_ax = initial_ax
         .filter(|pre| !locked_input && pre.count_competing_keyboard == needs_competing_keyboard);
@@ -2417,7 +2489,8 @@ async fn gate_background_window_inner(
             // Keep `element_guard` owned inside the worker until exit so a hard
             // timeout cannot drop the `AXUIElementRef` under an in-flight IPC.
             let _keep_element = &element_guard;
-            decide_background_window_with_bounds(
+            let mut exact = false;
+            let result = decide_background_window_with_bounds_exact(
                 pid,
                 window_id,
                 element_guard.as_ref().map(|guard| guard.as_ptr()),
@@ -2430,7 +2503,12 @@ async fn gate_background_window_inner(
                 Some(cancel),
                 Some(phase),
                 Some(saw_unresponsive),
-            )
+                Some(&mut exact),
+            );
+            if let Some(flag) = ax_target_exact {
+                flag.store(exact, std::sync::atomic::Ordering::Release);
+            }
+            result
         },
     )
     .await
@@ -2447,12 +2525,24 @@ async fn gate_background_window_inner(
     })
 }
 
-/// Gates an action the caller already described through `snapshot`, and gives
-/// the snapshot the window facts the gate read. When `allow_cached_window` is
-/// `true`, optionally reuses a fresh observer-backed `WindowDescriptionCache`
-/// entry on the first attempt once live `AXWindows` confirms `window_id`
-/// belongs to `pid`. Returns whether the keys go out under a lock.
-pub(crate) async fn gate_from_snapshot_with_cached_window(
+/// Summary returned by [`gate_from_snapshot_with_budget`] so follow-up
+/// pre-delivery checks (such as popup-button refusal) can reuse the gate's
+/// lock, exact-window, and focused-window proofs without re-reading AX.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SnapshotGateOutcome {
+    pub(super) under_lock: bool,
+    pub(super) ax_target_exact: bool,
+    pub(super) focused_window: Option<crate::ax::exact_target::AxWindowId>,
+}
+
+/// Gates an action the caller already described through `snapshot`, anchored to
+/// `budget_anchor` so follow-up checks share the single [`GATE_HARD_DEADLINE`]
+/// budget. When `allow_cached_window` is `true`, optionally reuses a fresh
+/// observer-backed `WindowDescriptionCache` entry on the first attempt once
+/// live `AXWindows` confirms `window_id` belongs to `pid`. Returns the gate's
+/// lock, exact-window, and focused-window proof.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn gate_from_snapshot_with_budget(
     snapshot: &mut crate::windows::ActionWindowSnapshot,
     pid: i32,
     window_id: u32,
@@ -2460,7 +2550,8 @@ pub(crate) async fn gate_from_snapshot_with_cached_window(
     action: cua_driver_core::background_input::BackgroundAction,
     locked_input: bool,
     allow_cached_window: bool,
-) -> Result<bool, Refusal> {
+    budget_anchor: std::time::Instant,
+) -> Result<SnapshotGateOutcome, Refusal> {
     let mut telemetry = GateTelemetry::default();
     gate_from_snapshot_inner(
         snapshot,
@@ -2471,13 +2562,13 @@ pub(crate) async fn gate_from_snapshot_with_cached_window(
         locked_input,
         None,
         allow_cached_window,
-        None,
+        Some(budget_anchor),
         &mut telemetry,
     )
     .await
 }
 
-/// Like [`gate_from_snapshot_with_cached_window`], optionally reusing AX facts gathered
+/// Like [`gate_from_snapshot_with_budget`], optionally reusing AX facts gathered
 /// concurrently with `px_frame` and recording gather/sub-phase telemetry into
 /// `telemetry` on admission, refusal, and hard timeout.
 #[allow(clippy::too_many_arguments)]
@@ -2506,6 +2597,7 @@ pub(crate) async fn gate_from_snapshot_with_ax(
         telemetry,
     )
     .await
+    .map(|outcome| outcome.under_lock)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2520,9 +2612,10 @@ async fn gate_from_snapshot_inner(
     allow_cached_window: bool,
     budget_anchor: Option<std::time::Instant>,
     telemetry: &mut GateTelemetry,
-) -> Result<bool, Refusal> {
+) -> Result<SnapshotGateOutcome, Refusal> {
     let window = snapshot.cached_window_description(window_id).cloned();
-    let gate = gate_background_window_inner(
+    let ax_target_exact = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gate = gate_background_window_inner_with_exact(
         pid,
         window_id,
         element_ptr,
@@ -2533,6 +2626,7 @@ async fn gate_from_snapshot_inner(
         allow_cached_window,
         budget_anchor,
         Some(telemetry),
+        Some(Arc::clone(&ax_target_exact)),
     );
     let outcome = match gate.await? {
         Ok(outcome) => outcome,
@@ -2555,7 +2649,11 @@ async fn gate_from_snapshot_inner(
         snapshot.seed_window_description(window);
     }
     snapshot.seed_focused_window(outcome.focused_window, outcome.gate_epoch);
-    Ok(outcome.under_lock)
+    Ok(SnapshotGateOutcome {
+        under_lock: outcome.under_lock,
+        ax_target_exact: ax_target_exact.load(std::sync::atomic::Ordering::Acquire),
+        focused_window: outcome.focused_window,
+    })
 }
 
 /// Under `locked_input`: the session is still locked and `window_id` is still

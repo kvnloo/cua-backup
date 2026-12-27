@@ -123,6 +123,10 @@ thread_local! {
         CFString::from_static_string("AXPosition"),
         CFString::from_static_string("AXSize"),
     ]);
+    static ROLE_AND_WINDOW_ATTRIBUTES: CFArray<CFString> = CFArray::from_CFTypes(&[
+        CFString::from_static_string("AXRole"),
+        CFString::from_static_string("AXWindow"),
+    ]);
 }
 
 fn names_through(last: NodeAttr) -> CFArray<CFString> {
@@ -584,6 +588,101 @@ pub(crate) unsafe fn read_window_minimized_and_frame(
     }
 }
 
+/// Read `AXRole` and `AXWindow` for `element` in a single
+/// `AXUIElementCopyMultipleAttributeValues` IPC clamped to `deadline`, falling
+/// back to deadline-clamped single-attribute reads only when the application
+/// refuses the batch. Returns `Err(AxIpcStop)` on cancellation, deadline
+/// expiry, or a waited-out timeout instead of collapsing to `(None, None)`.
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) unsafe fn read_role_and_window_within(
+    element: AXUIElementRef,
+    deadline: Option<Instant>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(Option<String>, Option<Ax>), AxIpcStop> {
+    use std::sync::atomic::Ordering;
+
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(AxIpcStop::Timeout);
+    }
+    let Some(applied) = apply_messaging_timeout(element, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+    else {
+        return Err(AxIpcStop::Timeout);
+    };
+    let _reset = deadline.map(|_| RawTimeoutReset::new(element));
+    let started = Instant::now();
+    match ROLE_AND_WINDOW_ATTRIBUTES.with(|names| copy_multiple(element, names)) {
+        Reply::Values(values) => {
+            let slot = |index: isize| {
+                let raw = *values.get(index)?;
+                (!raw.is_null()).then(|| CFType::wrap_under_get_rule(raw))
+            };
+            let role = slot(0).as_ref().and_then(string_of);
+            let window = slot(1).as_ref().and_then(|value| element_of(value));
+            if (role.is_none() || window.is_none())
+                && (cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                    || deadline.is_some_and(|d| Instant::now() >= d))
+            {
+                return Err(AxIpcStop::Timeout);
+            }
+            Ok((role, window))
+        }
+        Reply::Refused => {
+            let read_single = |name: &str| -> Result<Option<CFType>, AxIpcStop> {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err(AxIpcStop::Timeout);
+                }
+                let Some(applied) =
+                    apply_messaging_timeout(element, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+                else {
+                    return Err(AxIpcStop::Timeout);
+                };
+                let started = Instant::now();
+                match read_optional_attr(element, name) {
+                    Ok(value) => Ok(value),
+                    Err(error) => {
+                        if let Some(stop) = classify_ipc_error(
+                            error,
+                            started.elapsed(),
+                            applied,
+                            deadline,
+                            Instant::now(),
+                        ) {
+                            Err(stop)
+                        } else if cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                            || deadline.is_some_and(|d| Instant::now() >= d)
+                        {
+                            Err(AxIpcStop::Timeout)
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                }
+            };
+            let role = read_single("AXRole")?.as_ref().and_then(string_of);
+            let window = read_single("AXWindow")?
+                .as_ref()
+                .and_then(|value| element_of(value));
+            Ok((role, window))
+        }
+        Reply::Unanswered(error) => {
+            if let Some(stop) =
+                classify_ipc_error(error, started.elapsed(), applied, deadline, Instant::now())
+            {
+                Err(stop)
+            } else if cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                || deadline.is_some_and(|d| Instant::now() >= d)
+            {
+                Err(AxIpcStop::Timeout)
+            } else {
+                Ok((None, None))
+            }
+        }
+    }
+}
+
 /// The `AXRows` of a table, list or outline and its `AXVisibleRows`, in one
 /// round trip clamped to `deadline`; `None` when it does not publish both.
 ///
@@ -875,5 +974,27 @@ mod tests {
         );
         assert_eq!(unsafe { valid.number(NodeAttr::MinValue) }, Some(0.0));
         assert_eq!(unsafe { valid.number(NodeAttr::MaxValue) }, Some(100.0));
+    }
+
+    #[test]
+    fn read_role_and_window_within_returns_timeout_on_cancel_or_expired_deadline() {
+        use super::read_role_and_window_within;
+        use crate::ax::bindings::Ax;
+        use crate::ax::responsiveness::AxIpcStop;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let app = Ax::app(std::process::id() as i32).expect("self AXUIElement");
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(
+            unsafe { read_role_and_window_within(*app, None, Some(&cancelled)) },
+            Err(AxIpcStop::Timeout)
+        );
+        let expired = Instant::now() - Duration::from_millis(10);
+        let active = AtomicBool::new(false);
+        assert_eq!(
+            unsafe { read_role_and_window_within(*app, Some(expired), Some(&active)) },
+            Err(AxIpcStop::Timeout)
+        );
     }
 }
