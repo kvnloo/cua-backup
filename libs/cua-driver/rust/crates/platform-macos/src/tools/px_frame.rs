@@ -14,7 +14,31 @@
 
 use cua_driver_core::os_backend::Refusal;
 
+use crate::capture::{Bounded, KeyedSingleFlight};
 use crate::windows::WindowBounds;
+
+type DescribeWindowFlights =
+    KeyedSingleFlight<u32, (u64, u64), Option<crate::windows::WindowDescription>>;
+
+fn describe_window_flights() -> &'static DescribeWindowFlights {
+    static FLIGHTS: std::sync::OnceLock<DescribeWindowFlights> = std::sync::OnceLock::new();
+    FLIGHTS.get_or_init(KeyedSingleFlight::new)
+}
+
+fn describe_window_coalesced(
+    window_id: u32,
+    deadline: Option<std::time::Instant>,
+) -> Bounded<Option<crate::windows::WindowDescription>> {
+    if window_id == 0 {
+        return Bounded::Ready(None);
+    }
+    describe_window_flights().run_until(
+        window_id,
+        deadline,
+        || crate::windows::window_description_invalidation_token(window_id),
+        || crate::windows::describe_window(window_id),
+    )
+}
 
 /// A window's screen origin plus the physical-pixels-per-logical-point scale
 /// of its `screencapture` output.
@@ -161,26 +185,35 @@ enum CachedDimensionsLookup {
     GuardFailed,
 }
 
-fn resolve_with_info(
+type ResolvedWindowFrame = (
+    WindowPxFrame,
+    PxFrameSource,
+    crate::windows::WindowDescription,
+);
+
+fn resolve_with_info_within(
     pid: Option<i32>,
     window_id: u32,
-) -> Result<
-    (
-        WindowPxFrame,
-        PxFrameSource,
-        crate::windows::WindowDescription,
-    ),
-    PxFrameError,
-> {
-    let info = crate::windows::describe_window(window_id)
-        .filter(|w| valid_window_info(w, pid))
-        .ok_or(PxFrameError::WindowNotFound { window_id })?;
-    let (frame, source) = resolve_frame_for_info(window_id, &info)?;
-    Ok((frame, source, info))
+    deadline: Option<std::time::Instant>,
+) -> Bounded<Result<ResolvedWindowFrame, PxFrameError>> {
+    let Bounded::Ready(described) = describe_window_coalesced(window_id, deadline) else {
+        return Bounded::TimedOut;
+    };
+    let Some(info) = described.filter(|w| valid_window_info(w, pid)) else {
+        return Bounded::Ready(Err(PxFrameError::WindowNotFound { window_id }));
+    };
+    match resolve_frame_for_info_within(window_id, &info, deadline) {
+        Bounded::Ready(Ok((frame, source))) => Bounded::Ready(Ok((frame, source, info))),
+        Bounded::Ready(Err(err)) => Bounded::Ready(Err(err)),
+        Bounded::TimedOut => Bounded::TimedOut,
+    }
 }
 
 fn resolve(pid: Option<i32>, window_id: u32) -> Result<WindowPxFrame, PxFrameError> {
-    resolve_with_info(pid, window_id).map(|(frame, _, _)| frame)
+    match resolve_with_info_within(pid, window_id, None) {
+        Bounded::Ready(res) => res.map(|(frame, _, _)| frame),
+        Bounded::TimedOut => unreachable!("unbounded frame resolve cannot time out"),
+    }
 }
 
 pub(crate) fn valid_window_info(
@@ -246,35 +279,70 @@ fn cached_dimensions_for_window_with(
 /// [`CachedDimensionsLookup::GuardFailed`] so the caller skips directly to
 /// `capture_window_dimensions` without repeating those shared predicates
 /// (matching `#10390`, `#2237`, and `#9254`).
-fn cached_dimensions_for_window(
+fn cached_dimensions_for_window_within(
     info: &crate::windows::WindowDescription,
-) -> CachedDimensionsLookup {
-    cached_dimensions_for_window_with(
+    deadline: Option<std::time::Instant>,
+) -> Bounded<CachedDimensionsLookup> {
+    let timed_out = std::cell::Cell::new(false);
+    let lookup = cached_dimensions_for_window_with(
         info,
         cua_driver_core::desktop_state::DesktopMode::foreground(),
-        crate::capture::cached_window_dimensions,
-        crate::capture::query_window_parent_cached,
+        |w| match crate::capture::cached_window_dimensions_within(w, deadline) {
+            Bounded::Ready(entry) => entry,
+            Bounded::TimedOut => {
+                timed_out.set(true);
+                None
+            }
+        },
+        |w| match crate::capture::query_window_parent_cached_within(w, deadline) {
+            Bounded::Ready(parent) => parent,
+            Bounded::TimedOut => {
+                timed_out.set(true);
+                None
+            }
+        },
         crate::windows::is_open_save_panel,
         || crate::capture::refuse_without_direct_capture_consent().is_ok(),
         crate::permissions::status::screen_recording_granted_cached,
-    )
+    );
+    if timed_out.get() {
+        Bounded::TimedOut
+    } else {
+        Bounded::Ready(lookup)
+    }
 }
 
 /// Attempt to resolve `window_id`'s pixel frame from cached dimensions or
 /// display-computed dimensions without issuing a screenshot capture. Returns
 /// `Ok(None)` when a live capture is required (double miss or background guard
-/// failure), `Err(WindowNotFound)` for degenerate bounds, and
-/// `Err(FrameMismatch)` when cached dimensions disagree with `info.bounds`.
-pub(crate) fn try_resolve_frame_without_capture(
+/// failure), `Err(WindowNotFound)` for degenerate bounds, `Err(FrameMismatch)`
+/// when cached dimensions disagree with `info.bounds`, and
+/// [`Bounded::TimedOut`] if a single-flight wait reaches `deadline`.
+pub(crate) fn try_resolve_frame_without_capture_within(
     window_id: u32,
     info: &crate::windows::WindowDescription,
-) -> Result<Option<(WindowPxFrame, PxFrameSource)>, PxFrameError> {
-    try_resolve_frame_without_capture_with(
+    deadline: Option<std::time::Instant>,
+) -> Bounded<Result<Option<(WindowPxFrame, PxFrameSource)>, PxFrameError>> {
+    if !valid_window_info(info, None) {
+        return Bounded::Ready(Err(PxFrameError::WindowNotFound { window_id }));
+    }
+    let Bounded::Ready(cached) = cached_dimensions_for_window_within(info, deadline) else {
+        return Bounded::TimedOut;
+    };
+    let computed = if cached == CachedDimensionsLookup::Miss {
+        match crate::capture::computed_window_size_within(info, deadline) {
+            Bounded::Ready(size) => size,
+            Bounded::TimedOut => return Bounded::TimedOut,
+        }
+    } else {
+        None
+    };
+    Bounded::Ready(try_resolve_frame_without_capture_with(
         window_id,
         info,
-        || cached_dimensions_for_window(info),
-        || crate::capture::computed_window_size(info),
-    )
+        || cached,
+        || computed,
+    ))
 }
 
 fn try_resolve_frame_without_capture_with(
@@ -314,17 +382,44 @@ fn try_resolve_frame_without_capture_with(
     }
 }
 
-fn resolve_frame_for_info(
+fn resolve_frame_for_info_within(
     window_id: u32,
     info: &crate::windows::WindowDescription,
-) -> Result<(WindowPxFrame, PxFrameSource), PxFrameError> {
-    resolve_frame_for_info_with(
+    deadline: Option<std::time::Instant>,
+) -> Bounded<Result<(WindowPxFrame, PxFrameSource), PxFrameError>> {
+    let Bounded::Ready(cached) = cached_dimensions_for_window_within(info, deadline) else {
+        return Bounded::TimedOut;
+    };
+    let computed = if cached == CachedDimensionsLookup::Miss {
+        match crate::capture::computed_window_size_within(info, deadline) {
+            Bounded::Ready(size) => size,
+            Bounded::TimedOut => return Bounded::TimedOut,
+        }
+    } else {
+        None
+    };
+    let capture_timed_out = std::cell::Cell::new(false);
+    let res = resolve_frame_for_info_with(
         window_id,
         info,
-        || cached_dimensions_for_window(info),
-        || crate::capture::computed_window_size(info),
-        || capture_window_dimensions(window_id, info),
-    )
+        || cached,
+        || computed,
+        || match capture_window_dimensions_within(window_id, info, deadline) {
+            Bounded::Ready(res) => res,
+            Bounded::TimedOut => {
+                capture_timed_out.set(true);
+                Err(PxFrameError::CaptureUnavailable {
+                    window_id,
+                    reason: "window frame lookup timed out".to_owned(),
+                })
+            }
+        },
+    );
+    if capture_timed_out.get() {
+        Bounded::TimedOut
+    } else {
+        Bounded::Ready(res)
+    }
 }
 
 fn resolve_frame_for_info_with(
@@ -373,15 +468,21 @@ fn resolve_frame_for_info_with(
     ))
 }
 
-fn capture_window_dimensions(
+fn capture_window_dimensions_within(
     window_id: u32,
     info: &crate::windows::WindowDescription,
-) -> Result<(u32, u32), PxFrameError> {
+    deadline: Option<std::time::Instant>,
+) -> Bounded<Result<(u32, u32), PxFrameError>> {
+    let now = std::time::Instant::now();
+    if deadline.is_some_and(|d| now >= d) {
+        return Bounded::TimedOut;
+    }
     let off_space = crate::windows::on_current_space_for_description(info) == Some(false);
-    let deadline = std::time::Instant::now() + crate::capture::DEFAULT_WINDOW_CAPTURE_TIMEOUT;
-    crate::capture::screenshot_window_image_within(
+    let default_deadline = now + crate::capture::DEFAULT_WINDOW_CAPTURE_TIMEOUT;
+    let effective_deadline = deadline.map_or(default_deadline, |d| d.min(default_deadline));
+    let res = crate::capture::screenshot_window_image_within(
         window_id,
-        deadline,
+        effective_deadline,
         off_space,
         Some(info.clone()),
         0,
@@ -391,7 +492,11 @@ fn capture_window_dimensions(
     .map_err(|e| PxFrameError::CaptureUnavailable {
         window_id,
         reason: e.to_string(),
-    })
+    });
+    if res.is_err() && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return Bounded::TimedOut;
+    }
+    Bounded::Ready(res)
 }
 
 /// The shared refusal for a pixel action whose window cannot be framed.
@@ -495,24 +600,37 @@ pub async fn resolve_or_refuse(pid: i32, window_id: u32) -> Result<WindowPxFrame
 pub(crate) async fn resolve_or_refuse_with_info_and_source(
     pid: i32,
     window_id: u32,
-) -> Result<
-    (
-        WindowPxFrame,
-        PxFrameSource,
-        crate::windows::WindowDescription,
-    ),
-    Refusal,
-> {
+) -> Result<ResolvedWindowFrame, Refusal> {
+    match resolve_or_refuse_with_info_and_source_within(pid, window_id, None).await {
+        Bounded::Ready(res) => res,
+        Bounded::TimedOut => Err(Refusal::failed(format!(
+            "window frame lookup for window_id {window_id} timed out. Not dispatching."
+        ))),
+    }
+}
+
+/// Like [`resolve_or_refuse_with_info_and_source`], returning
+/// [`Bounded::TimedOut`] without queuing duplicate `describe_window` IPCs when
+/// `deadline` is reached while waiting on a single-flight lookup or capture.
+pub(crate) async fn resolve_or_refuse_with_info_and_source_within(
+    pid: i32,
+    window_id: u32,
+    deadline: Option<std::time::Instant>,
+) -> Bounded<Result<ResolvedWindowFrame, Refusal>> {
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return Bounded::TimedOut;
+    }
     match cua_driver_core::desktop_state::spawn_blocking(move || {
-        resolve_with_info(Some(pid), window_id)
+        resolve_with_info_within(Some(pid), window_id, deadline)
     })
     .await
     {
-        Ok(Ok(resolved)) => Ok(resolved),
-        Ok(Err(e)) => Err(refusal(&e)),
-        Err(e) => Err(Refusal::failed(format!(
+        Ok(Bounded::Ready(Ok(resolved))) => Bounded::Ready(Ok(resolved)),
+        Ok(Bounded::Ready(Err(e))) => Bounded::Ready(Err(refusal(&e))),
+        Ok(Bounded::TimedOut) => Bounded::TimedOut,
+        Err(e) => Bounded::Ready(Err(Refusal::failed(format!(
             "window frame lookup for window_id {window_id} failed: {e}. Not dispatching."
-        ))),
+        )))),
     }
 }
 
@@ -1017,5 +1135,70 @@ mod tests {
             .unwrap_err(),
             PxFrameError::WindowNotFound { window_id: 77 }
         );
+    }
+
+    #[test]
+    fn describe_window_flights_coalesce_same_window_and_respect_deadline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+
+        let flights = Arc::new(DescribeWindowFlights::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let f1 = Arc::clone(&flights);
+        let c1 = Arc::clone(&calls);
+        let leader = std::thread::spawn(move || {
+            f1.run_until(
+                55,
+                None,
+                || (1, 1),
+                || {
+                    c1.fetch_add(1, Ordering::SeqCst);
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    None
+                },
+            )
+        });
+        entered_rx.recv().expect("leader entered");
+
+        // Waiter with short deadline times out without issuing a duplicate describe_window.
+        let timed_out = flights.run_until(
+            55,
+            Some(Instant::now() + Duration::from_millis(20)),
+            || (1, 1),
+            || panic!("coalesced waiter must not invoke fetch"),
+        );
+        assert_eq!(timed_out, Bounded::TimedOut);
+
+        // Concurrent waiter with same fence shares the leader's result.
+        let f2 = Arc::clone(&flights);
+        let follower = std::thread::spawn(move || {
+            f2.run_until(55, None, || (1, 1), || panic!("follower must not fetch"))
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while flights.flight_holders(&55) < 4 {
+            assert!(
+                Instant::now() < wait_deadline,
+                "follower did not join in-flight leader"
+            );
+            std::thread::yield_now();
+        }
+        let _ = release_tx.send(());
+        assert!(matches!(leader.join().unwrap(), Bounded::Ready(None)));
+        assert!(matches!(follower.join().unwrap(), Bounded::Ready(None)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Already-expired deadline returns TimedOut without invoking fetch.
+        let expired = flights.run_until(
+            55,
+            Some(Instant::now() - Duration::from_millis(1)),
+            || (1, 1),
+            || panic!("expired caller must not invoke fetch"),
+        );
+        assert_eq!(expired, Bounded::TimedOut);
     }
 }

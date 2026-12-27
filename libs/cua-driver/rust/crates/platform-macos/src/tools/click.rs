@@ -1108,77 +1108,84 @@ impl super::backend::Native {
             None
         };
 
-        let mut prior_px_ms = 0u64;
-        let mut prior_gate_ms = 0u64;
-        let mut fallback_pre: Option<super::PreGatheredAx> = None;
-        let mut prior_gate_err: Option<super::GateRunError> = None;
+        let mut fallback: Option<SpeculativeFallback> = None;
         let mut gate_budget_anchor: Option<std::time::Instant> = None;
 
         if let Some((desc, obs_gen, token)) = candidate {
             let spec_started = std::time::Instant::now();
             gate_budget_anchor = Some(spec_started);
             let spec_desc = desc.clone();
-            let spec_run = super::run_gate_bounded(
-                pid,
+            let coop_deadline = speculative_coop_deadline(spec_started);
+            let frame_deadline = spec_started + super::GATE_HARD_DEADLINE;
+            // Keep `try_resolve_frame_without_capture_within` outside the
+            // per-PID gate slot so a stalled parent/display lookup cannot mark
+            // `pid`'s AX gate slot stalled for unrelated calls.
+            let spec_run = run_speculative_frame_and_gate(
+                spec_started,
                 super::GATE_HARD_DEADLINE,
-                move |cancel, phase, saw_unresponsive| {
-                    use std::sync::atomic::Ordering;
-                    if cancel.load(Ordering::Acquire) {
-                        return SpeculativeRun::Cancelled;
+                coop_deadline,
+                async move {
+                    match cua_driver_core::desktop_state::spawn_blocking(move || {
+                        super::px_frame::try_resolve_frame_without_capture_within(
+                            wid,
+                            &spec_desc,
+                            Some(frame_deadline),
+                        )
+                    })
+                    .await
+                    {
+                        Ok(crate::capture::Bounded::Ready(res)) => {
+                            crate::capture::Bounded::Ready(Ok(res))
+                        }
+                        Ok(crate::capture::Bounded::TimedOut) => crate::capture::Bounded::TimedOut,
+                        Err(_) => crate::capture::Bounded::Ready(Err(())),
                     }
-                    phase.store(
-                        crate::ax::exact_target::GATE_PHASE_WINDOWSERVER,
-                        Ordering::Release,
-                    );
-                    let frame_started = std::time::Instant::now();
-                    let frame_res =
-                        super::px_frame::try_resolve_frame_without_capture(wid, &spec_desc);
-                    let frame_ms = elapsed_ms(frame_started);
-                    let Ok(Some((frame, source))) = frame_res else {
-                        return SpeculativeRun::FrameNeedsFallback { frame_ms };
-                    };
-                    if cancel.load(Ordering::Acquire) {
-                        return SpeculativeRun::Cancelled;
-                    }
-                    // Anchor `coop_deadline` to `spec_started` (the same anchor
-                    // as `GATE_HARD_DEADLINE`) so slow frame resolution cannot
-                    // erode the 500 ms cooperative grace window.
-                    let coop_deadline = speculative_coop_deadline(spec_started);
-                    if std::time::Instant::now() >= coop_deadline {
-                        return SpeculativeRun::FrameNeedsFallback { frame_ms };
-                    }
-                    let outcome = crate::ax::exact_target::gather_ax_background_facts_within(
+                },
+                |frame, source, frame_ms, remaining_hard| {
+                    super::run_gate_bounded(
                         pid,
-                        wid,
-                        None,
-                        false,
-                        false,
-                        Some(coop_deadline),
-                        Some(&cancel),
-                        Some(&phase),
-                        true,
-                    );
-                    if outcome.ax.app_unresponsive {
-                        saw_unresponsive.store(true, Ordering::Release);
-                    }
-                    let after = desktop().snapshot();
-                    let after_obs_gen =
-                        crate::events::active_geometry_observer_generation(pid as u32);
-                    let after_token = crate::windows::window_description_invalidation_token(wid);
-                    SpeculativeRun::Evaluated {
-                        frame_ms,
-                        output: Box::new(SpeculativeWorkerOutput {
-                            frame,
-                            source,
-                            started: spec_started,
-                            outcome,
-                            after_connected: after.connected,
-                            after_epoch: after.epoch,
-                            after_windows_epoch: after.windows_epoch,
-                            after_obs_gen,
-                            after_token,
-                        }),
-                    }
+                        remaining_hard,
+                        move |cancel, phase, saw_unresponsive| {
+                            use std::sync::atomic::Ordering;
+                            if cancel.load(Ordering::Acquire) {
+                                return SpeculativeRun::Cancelled;
+                            }
+                            let outcome =
+                                crate::ax::exact_target::gather_ax_background_facts_within(
+                                    pid,
+                                    wid,
+                                    None,
+                                    false,
+                                    false,
+                                    Some(coop_deadline),
+                                    Some(&cancel),
+                                    Some(&phase),
+                                    true,
+                                );
+                            if outcome.ax.app_unresponsive {
+                                saw_unresponsive.store(true, Ordering::Release);
+                            }
+                            let after = desktop().snapshot();
+                            let after_obs_gen =
+                                crate::events::active_geometry_observer_generation(pid as u32);
+                            let after_token =
+                                crate::windows::window_description_invalidation_token(wid);
+                            SpeculativeRun::Evaluated {
+                                frame_ms,
+                                output: Box::new(SpeculativeWorkerOutput {
+                                    frame,
+                                    source,
+                                    started: spec_started,
+                                    outcome,
+                                    after_connected: after.connected,
+                                    after_epoch: after.epoch,
+                                    after_windows_epoch: after.windows_epoch,
+                                    after_obs_gen,
+                                    after_token,
+                                }),
+                            }
+                        },
+                    )
                 },
             )
             .await;
@@ -1231,31 +1238,30 @@ impl super::backend::Native {
                     pre,
                     gate_err,
                 } => {
-                    crate::windows::invalidate_window_description(wid);
-                    prior_px_ms = px_ms;
-                    prior_gate_ms = gate_ms;
-                    fallback_pre = pre.map(|p| *p);
-                    prior_gate_err = gate_err;
+                    fallback = Some(SpeculativeFallback {
+                        px_ms,
+                        gate_ms,
+                        pre,
+                        gate_err,
+                    });
                 }
             }
         }
 
         // Path 2: targeted `describe_window(wid)` (never full
-        // `on_screen_descriptions()`), overlapping with the target-app AX fact
-        // gather only when `pid` is valid, the cache already records `pid` as
-        // owning `wid`, and Path 1 did not already run/fail an AX gather.
-        let anchor_coop_exhausted = gate_budget_anchor
-            .is_some_and(|anchor| std::time::Instant::now() >= speculative_coop_deadline(anchor));
-        let cached_owner_pid =
-            if fallback_pre.is_some() || prior_gate_err.is_some() || anchor_coop_exhausted {
-                None
-            } else {
-                crate::windows::cached_window_description(wid).map(|w| w.pid)
-            };
-        timings.aim_px_desc_source = Some("describe_window");
-        let (aim_res, px_ms, ax_wait_ms) = run_with_optional_pregather(
+        // `on_screen_descriptions()`), short-circuiting immediately when Path 1
+        // already returned a gate error or exhausted `GATE_HARD_DEADLINE`, and
+        // otherwise bounded to the remaining `GATE_HARD_DEADLINE`.
+        let mut seen_px_source = None;
+        let path2_res = run_background_path2_or_short_circuit(
             pid,
-            cached_owner_pid,
+            wid,
+            fallback,
+            || crate::windows::cached_window_description(wid).map(|w| w.pid),
+            gate_budget_anchor,
+            std::time::Instant::now(),
+            timings,
+            crate::windows::invalidate_window_description,
             |cancel| {
                 tokio::spawn(async move {
                     let now = std::time::Instant::now();
@@ -1302,22 +1308,27 @@ impl super::backend::Native {
                     .await
                 })
             },
-            super::px_frame::resolve_or_refuse_with_info_and_source(pid, wid),
+            |budget| {
+                let deadline = std::time::Instant::now() + budget;
+                super::px_frame::resolve_or_refuse_with_info_and_source_within(
+                    pid,
+                    wid,
+                    Some(deadline),
+                )
+            },
             |(frame, source, description)| {
-                timings.aim_px_source = Some(source.as_str());
+                seen_px_source = Some(source.as_str());
                 snapshot.seed_window_description(description);
                 let (screen, local) = admit_point(&frame)?;
                 Ok(((screen, local), source))
             },
         )
         .await;
-        timings.aim_px_frame = prior_px_ms.saturating_add(px_ms);
-        timings.aim_gate = prior_gate_ms;
-        let ((screen, local), px_source, ax_res) = aim_res?;
-        if let Some(err) = prior_gate_err {
-            timings.aim_gate_stop = Some(super::gate_run_error_stop(err));
-            return Err(super::gate_run_error_to_refusal(pid, wid, err));
+        if let Some(source) = seen_px_source {
+            timings.aim_px_source = Some(source);
         }
+        let ((screen, local), px_source, ax_res, fallback_pre, prior_gate_ms, ax_wait_ms) =
+            path2_res?;
         let candidate_pre = match ax_res {
             Some(Err(err)) => {
                 timings.aim_gate = prior_gate_ms.saturating_add(ax_wait_ms);
@@ -3536,6 +3547,202 @@ fn evaluate_speculative_run(
     }
 }
 
+struct SpeculativeFallback {
+    px_ms: u64,
+    gate_ms: u64,
+    pre: Option<Box<super::PreGatheredAx>>,
+    gate_err: Option<super::GateRunError>,
+}
+
+enum Path2PxError {
+    TimedOut,
+    Refused(Refusal),
+}
+
+type SpeculativeFrameOutcome = Result<
+    Option<(
+        super::px_frame::WindowPxFrame,
+        super::px_frame::PxFrameSource,
+    )>,
+    super::px_frame::PxFrameError,
+>;
+
+async fn run_speculative_frame_and_gate<FrameFut, GateFut>(
+    spec_started: std::time::Instant,
+    hard_deadline: std::time::Duration,
+    coop_deadline: std::time::Instant,
+    frame_fut: FrameFut,
+    run_gate: impl FnOnce(
+        super::px_frame::WindowPxFrame,
+        super::px_frame::PxFrameSource,
+        u64,
+        std::time::Duration,
+    ) -> GateFut,
+) -> Result<SpeculativeRun, super::GateRunError>
+where
+    FrameFut:
+        std::future::Future<Output = crate::capture::Bounded<Result<SpeculativeFrameOutcome, ()>>>,
+    GateFut: std::future::Future<Output = Result<SpeculativeRun, super::GateRunError>>,
+{
+    let frame_started = std::time::Instant::now();
+    match tokio::time::timeout(hard_deadline, frame_fut).await {
+        Err(_) | Ok(crate::capture::Bounded::TimedOut) => Err(super::GateRunError::TimedOut {
+            phase: crate::ax::exact_target::GATE_PHASE_WINDOWSERVER,
+            saw_unresponsive: false,
+        }),
+        Ok(crate::capture::Bounded::Ready(Err(()))) => Err(super::GateRunError::Panicked),
+        Ok(crate::capture::Bounded::Ready(Ok(Ok(Some((frame, source)))))) => {
+            let frame_ms = elapsed_ms(frame_started);
+            let now = std::time::Instant::now();
+            let remaining_hard = (spec_started + hard_deadline).saturating_duration_since(now);
+            // Anchor `coop_deadline` to `spec_started` (the same anchor as
+            // `GATE_HARD_DEADLINE`) so slow frame resolution cannot erode the
+            // 500 ms cooperative grace window.
+            if now >= coop_deadline || remaining_hard.is_zero() {
+                Ok(SpeculativeRun::FrameNeedsFallback { frame_ms })
+            } else {
+                run_gate(frame, source, frame_ms, remaining_hard).await
+            }
+        }
+        Ok(crate::capture::Bounded::Ready(Ok(Ok(None) | Err(_)))) => {
+            Ok(SpeculativeRun::FrameNeedsFallback {
+                frame_ms: elapsed_ms(frame_started),
+            })
+        }
+    }
+}
+
+fn zero_budget_fallback_refusal(
+    pid: i32,
+    wid: u32,
+    px_ms: u64,
+    gate_ms: u64,
+    pre: Option<&super::PreGatheredAx>,
+    desc_source: &'static str,
+    timings: &mut ClickTimings,
+) -> Refusal {
+    let err = super::zero_budget_gate_error(pre);
+    timings.aim_px_frame = px_ms;
+    timings.aim_gate = gate_ms;
+    timings.aim_px_desc_source = Some(desc_source);
+    if let Some(pre) = pre {
+        timings.aim_gate_gathers = 1;
+        timings.aim_gate_ax_ms = Some(pre.ax_ms);
+        timings.aim_gate_lock_ms = Some(pre.lock_ms);
+    }
+    timings.aim_gate_stop = Some(super::gate_run_error_stop(err));
+    super::gate_run_error_to_refusal(pid, wid, err)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+async fn run_background_path2_or_short_circuit<Ax, Px, Out, PxFut>(
+    pid: i32,
+    wid: u32,
+    fallback: Option<SpeculativeFallback>,
+    cached_owner_pid: impl FnOnce() -> Option<i32>,
+    gate_budget_anchor: Option<std::time::Instant>,
+    now: std::time::Instant,
+    timings: &mut ClickTimings,
+    invalidate: impl FnOnce(u32),
+    spawn_ax: impl FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>) -> tokio::task::JoinHandle<Ax>,
+    resolve_frame: impl FnOnce(std::time::Duration) -> PxFut,
+    admit: impl FnOnce(Px) -> Result<(Out, super::px_frame::PxFrameSource), Refusal>,
+) -> Result<
+    (
+        Out,
+        super::px_frame::PxFrameSource,
+        Option<Ax>,
+        Option<super::PreGatheredAx>,
+        u64,
+        u64,
+    ),
+    Refusal,
+>
+where
+    Ax: Send + 'static,
+    PxFut: std::future::Future<Output = crate::capture::Bounded<Result<Px, Refusal>>>,
+{
+    let remaining_hard =
+        gate_budget_anchor.map(|a| (a + super::GATE_HARD_DEADLINE).saturating_duration_since(now));
+    let (prior_px_ms, prior_gate_ms, fallback_pre) = if let Some(fb) = fallback {
+        invalidate(wid);
+        if let Some(err) = fb.gate_err {
+            timings.aim_px_frame = fb.px_ms;
+            timings.aim_gate = fb.gate_ms;
+            timings.aim_px_desc_source = Some("observer_cache");
+            timings.aim_gate_stop = Some(super::gate_run_error_stop(err));
+            return Err(super::gate_run_error_to_refusal(pid, wid, err));
+        }
+        if remaining_hard.is_some_and(|d| d.is_zero()) {
+            return Err(zero_budget_fallback_refusal(
+                pid,
+                wid,
+                fb.px_ms,
+                fb.gate_ms,
+                fb.pre.as_deref(),
+                "observer_cache",
+                timings,
+            ));
+        }
+        (fb.px_ms, fb.gate_ms, fb.pre.map(|p| *p))
+    } else {
+        (0, 0, None)
+    };
+
+    let remaining_px_budget = remaining_hard.unwrap_or(super::GATE_HARD_DEADLINE);
+    if remaining_px_budget.is_zero() {
+        return Err(zero_budget_fallback_refusal(
+            pid,
+            wid,
+            prior_px_ms,
+            prior_gate_ms,
+            fallback_pre.as_ref(),
+            "describe_window",
+            timings,
+        ));
+    }
+
+    let anchor_coop_exhausted =
+        gate_budget_anchor.is_some_and(|anchor| now >= speculative_coop_deadline(anchor));
+    let owner_pid = if fallback_pre.is_some() || anchor_coop_exhausted {
+        None
+    } else {
+        cached_owner_pid()
+    };
+    timings.aim_px_desc_source = Some("describe_window");
+    let (aim_res, px_ms, ax_wait_ms) = run_with_optional_pregather(
+        pid,
+        owner_pid,
+        spawn_ax,
+        async move {
+            match tokio::time::timeout(remaining_px_budget, resolve_frame(remaining_px_budget))
+                .await
+            {
+                Ok(crate::capture::Bounded::Ready(res)) => res.map_err(Path2PxError::Refused),
+                Ok(crate::capture::Bounded::TimedOut) | Err(_) => Err(Path2PxError::TimedOut),
+            }
+        },
+        |px| admit(px).map_err(Path2PxError::Refused),
+    )
+    .await;
+    timings.aim_px_frame = prior_px_ms.saturating_add(px_ms);
+    timings.aim_gate = prior_gate_ms;
+    match aim_res {
+        Ok((out, source, ax_res)) => {
+            Ok((out, source, ax_res, fallback_pre, prior_gate_ms, ax_wait_ms))
+        }
+        Err(Path2PxError::TimedOut) => {
+            let err = super::GateRunError::TimedOut {
+                phase: crate::ax::exact_target::GATE_PHASE_WINDOWSERVER,
+                saw_unresponsive: false,
+            };
+            timings.aim_gate_stop = Some(super::gate_run_error_stop(err));
+            Err(super::gate_run_error_to_refusal(pid, wid, err))
+        }
+        Err(Path2PxError::Refused(refusal)) => Err(refusal),
+    }
+}
+
 fn apply_gate_telemetry(timings: &mut ClickTimings, telemetry: super::GateTelemetry) {
     timings.aim_gate_gathers = telemetry.gathers;
     timings.aim_gate_ax_ms = telemetry.ax_ms;
@@ -5444,5 +5651,345 @@ mod tests {
         let _ = release_tx.send(());
         assert_eq!(real_gate.await.unwrap(), Ok(123));
         assert!(worker_saw_cancel.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn speculative_fallback_short_circuits_on_gate_err_and_zero_budget() {
+        use super::super::{GateRunError, PreGatheredAx, GATE_HARD_DEADLINE, WINDOWSERVER_BUSY};
+        use crate::ax::exact_target::{
+            AxBackgroundFacts, GATE_PHASE_SESSION_LOCK, GATE_PHASE_WINDOWSERVER,
+        };
+        use crate::ax::responsiveness::AxIpcStop;
+        use cua_driver_core::background_input::{refusal_codes, ElementAncestry};
+        use std::cell::Cell;
+        use std::time::Instant;
+
+        for (phase, expected_stop) in [
+            (GATE_PHASE_WINDOWSERVER, "hard_timeout_ws"),
+            (GATE_PHASE_SESSION_LOCK, "hard_timeout_lock"),
+        ] {
+            let invalidated = Cell::new(0u32);
+            let resolve_calls = Cell::new(0u32);
+            let mut timings = ClickTimings::default();
+            let now = Instant::now();
+            let err = run_background_path2_or_short_circuit::<(), (), (), _>(
+                42,
+                77,
+                Some(SpeculativeFallback {
+                    px_ms: 0,
+                    gate_ms: 5501,
+                    pre: None,
+                    gate_err: Some(GateRunError::TimedOut {
+                        phase,
+                        saw_unresponsive: false,
+                    }),
+                }),
+                || panic!("cached_owner_pid must not run when short-circuiting"),
+                Some(now),
+                now,
+                &mut timings,
+                |wid| invalidated.set(wid),
+                |_| panic!("pre-gather must not spawn when short-circuiting"),
+                |_| {
+                    resolve_calls.set(resolve_calls.get() + 1);
+                    async { crate::capture::Bounded::Ready(Ok(())) }
+                },
+                |()| Ok(((), super::super::px_frame::PxFrameSource::Cached)),
+            )
+            .await
+            .err()
+            .expect("prior gate error must short-circuit to refusal");
+
+            assert_eq!(invalidated.get(), 77);
+            assert_eq!(resolve_calls.get(), 0);
+            assert_eq!(timings.aim_px_desc_source, Some("observer_cache"));
+            assert_eq!(timings.aim_gate_stop, Some(expected_stop));
+            assert_eq!(timings.aim_px_frame, 0);
+            assert_eq!(timings.aim_gate, 5501);
+            let fields = err.fields();
+            assert_eq!(fields["code"], WINDOWSERVER_BUSY);
+            assert_eq!(fields["retryable"], true);
+            assert_eq!(fields["effect"], "refused");
+        }
+
+        // Exhausted hard deadline with `gate_err == None` and an AX-timeout `pre`
+        // skips Path 2, preserves `pre` telemetry, and returns `app_unresponsive`.
+        let now = Instant::now();
+        let expired = now - GATE_HARD_DEADLINE;
+        let invalidated = Cell::new(0u32);
+        let resolve_calls = Cell::new(0u32);
+        let mut timings = ClickTimings::default();
+        let pre = Box::new(PreGatheredAx {
+            ax: AxBackgroundFacts {
+                ax_window_present: false,
+                target_minimized: None,
+                app_hidden: None,
+                competing_keyboard_destinations: 0,
+                element: ElementAncestry::NotAddressed,
+                screen_locked: false,
+                locked_on_screen_siblings: None,
+                app_unresponsive: true,
+            },
+            focused_window: None,
+            count_competing_keyboard: false,
+            connected: true,
+            epoch: 1,
+            windows_epoch: 1,
+            started: expired,
+            ipc_stop: Some(AxIpcStop::AppUnresponsive),
+            lock_probe_timed_out: false,
+            ax_ms: 4990,
+            lock_ms: 12,
+        });
+        let err = run_background_path2_or_short_circuit::<(), (), (), _>(
+            42,
+            88,
+            Some(SpeculativeFallback {
+                px_ms: 2,
+                gate_ms: 5500,
+                pre: Some(pre),
+                gate_err: None,
+            }),
+            || panic!("cached_owner_pid must not run when budget is exhausted"),
+            Some(expired),
+            now,
+            &mut timings,
+            |wid| invalidated.set(wid),
+            |_| panic!("pre-gather must not spawn when budget is exhausted"),
+            |_| {
+                resolve_calls.set(resolve_calls.get() + 1);
+                async { crate::capture::Bounded::Ready(Ok(())) }
+            },
+            |()| Ok(((), super::super::px_frame::PxFrameSource::Cached)),
+        )
+        .await
+        .err()
+        .expect("exhausted hard deadline must short-circuit to refusal");
+
+        assert_eq!(invalidated.get(), 88);
+        assert_eq!(resolve_calls.get(), 0);
+        assert_eq!(timings.aim_px_desc_source, Some("observer_cache"));
+        assert_eq!(timings.aim_gate_stop, Some("hard_timeout_ax"));
+        assert_eq!(timings.aim_gate_gathers, 1);
+        assert_eq!(timings.aim_gate_ax_ms, Some(4990));
+        assert_eq!(timings.aim_gate_lock_ms, Some(12));
+        let fields = err.fields();
+        assert_eq!(fields["code"], refusal_codes::APP_UNRESPONSIVE);
+        assert_eq!(fields["effect"], "refused");
+    }
+
+    #[tokio::test]
+    async fn path2_frame_lookup_times_out_at_remaining_deadline_and_cancels_pregather() {
+        use super::super::{GATE_HARD_DEADLINE, WINDOWSERVER_BUSY};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
+        let observed_cancel = Arc::new(std::sync::Mutex::new(None::<Arc<AtomicBool>>));
+        let observed_cancel_spawn = Arc::clone(&observed_cancel);
+        let observed_budget = Arc::new(std::sync::Mutex::new(None::<Duration>));
+        let observed_budget_call = Arc::clone(&observed_budget);
+
+        // Unanchored Path 2 (`candidate == None`) receives the full `GATE_HARD_DEADLINE`
+        // and maps `Bounded::TimedOut` to `windowserver_busy` / `hard_timeout_ws`.
+        let unanchored_budget = Arc::new(std::sync::Mutex::new(None::<Duration>));
+        let unanchored_budget_call = Arc::clone(&unanchored_budget);
+        let mut unanchored_timings = ClickTimings::default();
+        let unanchored_err = run_background_path2_or_short_circuit::<(), (), (), _>(
+            42,
+            90,
+            None,
+            || None,
+            None,
+            Instant::now(),
+            &mut unanchored_timings,
+            |_| {},
+            |_| panic!("no cached owner means no pre-gather"),
+            move |budget| {
+                *unanchored_budget_call.lock().unwrap() = Some(budget);
+                async { crate::capture::Bounded::TimedOut }
+            },
+            |()| Ok(((), super::super::px_frame::PxFrameSource::Cached)),
+        )
+        .await
+        .err()
+        .expect("Bounded::TimedOut must refuse fail-closed");
+        assert_eq!(*unanchored_budget.lock().unwrap(), Some(GATE_HARD_DEADLINE));
+        assert_eq!(unanchored_timings.aim_gate_stop, Some("hard_timeout_ws"));
+        assert_eq!(unanchored_err.fields()["code"], WINDOWSERVER_BUSY);
+
+        // Legitimate fallback with remaining budget invokes Path 2 once and succeeds.
+        let now = Instant::now();
+        let anchor_ok = now - Duration::from_millis(100);
+        let mut ok_timings = ClickTimings::default();
+        let ok_res = run_background_path2_or_short_circuit::<(), (), &'static str, _>(
+            42,
+            92,
+            Some(SpeculativeFallback {
+                px_ms: 5,
+                gate_ms: 0,
+                pre: None,
+                gate_err: None,
+            }),
+            || None,
+            Some(anchor_ok),
+            now,
+            &mut ok_timings,
+            |_| {},
+            |_| panic!("no cached owner means no pre-gather"),
+            |_| async { crate::capture::Bounded::Ready(Ok(())) },
+            |()| Ok(("ok", super::super::px_frame::PxFrameSource::Computed)),
+        )
+        .await
+        .expect("fallback with remaining budget must invoke Path 2");
+        assert_eq!(ok_res.0, "ok");
+        assert_eq!(ok_timings.aim_px_desc_source, Some("describe_window"));
+
+        // Anchored Path 2 within the cooperative budget spawns pre-gather and
+        // cancels/aborts it when Path 2 times out (`Bounded::TimedOut`).
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let now = Instant::now();
+        let anchor = now - Duration::from_secs(2);
+        let expected_budget = GATE_HARD_DEADLINE - Duration::from_secs(2);
+        let mut timings = ClickTimings::default();
+
+        let task = tokio::spawn(async move {
+            let res = run_background_path2_or_short_circuit::<(), (), (), _>(
+                42,
+                91,
+                None,
+                || Some(42),
+                Some(anchor),
+                now,
+                &mut timings,
+                |_| {},
+                move |cancel| {
+                    *observed_cancel_spawn.lock().unwrap() = Some(cancel);
+                    tokio::spawn(async move {
+                        let _drop = DropSignal(Some(dropped_tx));
+                        let _ = started_tx.send(());
+                        std::future::pending::<()>().await;
+                    })
+                },
+                move |budget| {
+                    *observed_budget_call.lock().unwrap() = Some(budget);
+                    async move {
+                        let _ = gate_rx.await;
+                        crate::capture::Bounded::TimedOut
+                    }
+                },
+                |()| Ok(((), super::super::px_frame::PxFrameSource::Cached)),
+            )
+            .await;
+            (res, timings)
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .expect("pre-gather start wait must not hang")
+            .expect("pre-gather task started");
+        assert_eq!(*observed_budget.lock().unwrap(), Some(expected_budget));
+        let _ = gate_tx.send(());
+
+        let (res, timings) = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("Path-2 lookup must return at remaining deadline without overshoot")
+            .unwrap();
+        let err = res.err().expect("pending Path-2 lookup must time out");
+        assert_eq!(timings.aim_px_desc_source, Some("describe_window"));
+        assert_eq!(timings.aim_gate_stop, Some("hard_timeout_ws"));
+        let fields = err.fields();
+        assert_eq!(fields["code"], WINDOWSERVER_BUSY);
+        assert_eq!(fields["retryable"], true);
+        assert_eq!(fields["effect"], "refused");
+
+        let cancel_flag = observed_cancel.lock().unwrap().clone().unwrap();
+        assert!(
+            cancel_flag.load(Ordering::Acquire),
+            "PendingAxGather cancel flag must flip on Path-2 timeout"
+        );
+        tokio::time::timeout(Duration::from_secs(2), dropped_rx)
+            .await
+            .expect("PendingAxGather task abort must complete promptly")
+            .expect("PendingAxGather task must be aborted on Path-2 timeout");
+
+        // A never-resolving Path-2 future is forcibly cut off by `tokio::time::timeout`
+        // at the remaining `GATE_HARD_DEADLINE`, and does not prespawn AX once the
+        // cooperative budget is exhausted.
+        let now = Instant::now();
+        let remaining = Duration::from_millis(80);
+        let late_anchor = now - (GATE_HARD_DEADLINE - remaining);
+        let mut late_timings = ClickTimings::default();
+        let late_started = Instant::now();
+        let late_err = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_background_path2_or_short_circuit::<(), (), (), _>(
+                42,
+                93,
+                None,
+                || panic!("cached_owner_pid must be skipped past cooperative budget"),
+                Some(late_anchor),
+                now,
+                &mut late_timings,
+                |_| {},
+                |_| panic!("pre-gather must not spawn past cooperative budget"),
+                |budget| {
+                    assert_eq!(budget, remaining);
+                    std::future::pending()
+                },
+                |()| Ok(((), super::super::px_frame::PxFrameSource::Cached)),
+            ),
+        )
+        .await
+        .expect("pending Path-2 lookup must time out at remaining budget")
+        .err()
+        .expect("pending Path-2 lookup must return refusal");
+        assert!(late_started.elapsed() < Duration::from_secs(1));
+        assert_eq!(late_timings.aim_px_desc_source, Some("describe_window"));
+        assert_eq!(late_timings.aim_gate_stop, Some("hard_timeout_ws"));
+        assert_eq!(late_err.fields()["code"], WINDOWSERVER_BUSY);
+        assert_eq!(late_err.fields()["retryable"], true);
+    }
+
+    #[tokio::test]
+    async fn speculative_frame_timeout_does_not_stall_per_pid_gate_slot() {
+        use super::super::{run_gate_bounded_on, GateFlights, GateRunError};
+        use crate::ax::exact_target::GATE_PHASE_WINDOWSERVER;
+        use std::time::{Duration, Instant};
+
+        let flights = GateFlights::new();
+        let started = Instant::now();
+        let err = run_speculative_frame_and_gate(
+            started,
+            Duration::from_millis(80),
+            started + Duration::from_millis(60),
+            std::future::pending(),
+            |_, _, _, _| async { panic!("AX gate must not run when frame lookup times out") },
+        )
+        .await
+        .err()
+        .expect("pending frame lookup must time out");
+        assert!(matches!(
+            err,
+            GateRunError::TimedOut {
+                phase: GATE_PHASE_WINDOWSERVER,
+                saw_unresponsive: false,
+            }
+        ));
+        let ok = run_gate_bounded_on(&flights, 42, Duration::from_secs(1), |_, _, _| 7u32)
+            .await
+            .expect("AX gate slot must remain un-stalled after frame lookup timeout");
+        assert_eq!(ok, 7);
     }
 }

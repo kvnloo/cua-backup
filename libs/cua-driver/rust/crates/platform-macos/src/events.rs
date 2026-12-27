@@ -170,6 +170,23 @@ pub(crate) fn active_geometry_observer_generation(pid: u32) -> Option<u64> {
         .map(|(_, generation)| generation)
 }
 
+/// Generation of the active, attached, subscribed `AXObserver` for `pid` when
+/// it registered `AXWindowCreated`, `AXUIElementDestroyed`, and
+/// `AXSheetCreated` (required to invalidate `WINDOW_PARENT_CACHE`), or `None`
+/// otherwise.
+pub(crate) fn active_window_parent_observer_generation(pid: u32) -> Option<u64> {
+    let guard = ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .filter(|active| {
+            active.pid == pid
+                && active.subscribed
+                && active.attached
+                && active.sheet_created_registered
+                && is_current_generation(active.generation)
+        })
+        .map(|active| active.generation)
+}
+
 /// `(observer_generation, focused_ui_element_epoch)` for `pid` when its active,
 /// attached, subscribed `AXObserver` registered `AXFocusedUIElementChanged`, or
 /// `None` otherwise.
@@ -971,6 +988,7 @@ fn teardown_observer(
     //    until the finalizer below releases it on OS thread 0.
     CURRENT_GENERATION.fetch_add(1, Ordering::AcqRel);
     crate::input::skylight::invalidate_primed_key_windows();
+    crate::capture::invalidate_window_parent_cache();
     if let Some(aborted) = aborted {
         aborted.store(true, Ordering::Release);
     }
@@ -1714,6 +1732,9 @@ mod tests {
         ] {
             seed(0x7FFF_0301);
             seed(0x7FFF_0302);
+            let expect_parent_evict = matches!(name, "AXUIElementDestroyed" | "AXWindowCreated");
+            crate::capture::seed_window_parent_for_test(0x7FFF_0301, 42, Some(None));
+            crate::capture::seed_window_parent_for_test(0x7FFF_0302, 42, Some(None));
             invalidate_cache_for_ax_notification(name, 0x7FFF_0301, false);
             assert!(
                 crate::windows::cached_window_description(0x7FFF_0301).is_none(),
@@ -1723,12 +1744,25 @@ mod tests {
                 crate::windows::cached_window_description(0x7FFF_0302).is_some(),
                 "{name} should leave unrelated window cached"
             );
+            assert_eq!(
+                crate::capture::has_cached_window_parent_for_test(0x7FFF_0301),
+                !expect_parent_evict,
+                "{name} parent-cache invalidation mismatch"
+            );
+            assert!(
+                crate::capture::has_cached_window_parent_for_test(0x7FFF_0302),
+                "{name} should leave unrelated parent entry cached"
+            );
         }
 
         // AXSheetCreated clears the cache.
         seed(0x7FFF_0302);
+        crate::capture::seed_window_parent_for_test(0x7FFF_0302, 42, Some(None));
         invalidate_cache_for_ax_notification("AXSheetCreated", 0x7FFF_0302, false);
         assert!(crate::windows::cached_window_description(0x7FFF_0302).is_none());
+        assert!(!crate::capture::has_cached_window_parent_for_test(
+            0x7FFF_0302
+        ));
     }
 
     #[test]
@@ -1796,6 +1830,7 @@ mod tests {
         });
         assert_eq!(active_primed_observer_generation(42), None);
         assert_eq!(active_geometry_observer_generation(42), None);
+        assert_eq!(active_window_parent_observer_generation(42), None);
         assert_eq!(active_focused_element_observer_state(42), None);
         assert_eq!(current_geometry_observer(), None);
 
@@ -1808,6 +1843,7 @@ mod tests {
         mark_active_observer_attached(1, generation);
         assert_eq!(active_primed_observer_generation(42), None);
         assert_eq!(active_geometry_observer_generation(42), None);
+        assert_eq!(active_window_parent_observer_generation(42), None);
         assert_eq!(active_focused_element_observer_state(42), None);
 
         // Subscribed + mark_active_observer_attached activates all helpers.
@@ -1819,6 +1855,11 @@ mod tests {
         assert_eq!(active_primed_observer_generation(42), Some(generation));
         assert_eq!(active_primed_observer_generation(43), None);
         assert_eq!(active_geometry_observer_generation(42), Some(generation));
+        assert_eq!(
+            active_window_parent_observer_generation(42),
+            Some(generation)
+        );
+        assert_eq!(active_window_parent_observer_generation(43), None);
         assert_eq!(current_geometry_observer(), Some((42, generation)));
         let (obs_gen, focus_epoch_0) =
             active_focused_element_observer_state(42).expect("focused element observer active");
@@ -1856,6 +1897,23 @@ mod tests {
             assert_eq!(active_geometry_observer_generation(42), Some(generation));
         }
 
+        // Clearing sheet_created disables window-parent observer tracking;
+        // clearing unrelated optional flags (e.g. menus, geometry) does not.
+        *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveObserver {
+            sheet_created_registered: false,
+            ..full
+        });
+        assert_eq!(active_window_parent_observer_generation(42), None);
+        *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveObserver {
+            menus_registered: false,
+            geometry_registered: false,
+            ..full
+        });
+        assert_eq!(
+            active_window_parent_observer_generation(42),
+            Some(generation)
+        );
+
         // Clearing geometry or focused_element flags disables only their respective helper.
         *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveObserver {
             geometry_registered: false,
@@ -1878,10 +1936,11 @@ mod tests {
             active_focused_element_observer_state(42).expect("focused element observer active");
         assert_ne!(focus_epoch_0, focus_epoch_1);
 
-        // Advancing CURRENT_GENERATION invalidates all three helpers immediately.
+        // Advancing CURRENT_GENERATION invalidates all helpers immediately.
         CURRENT_GENERATION.fetch_add(1, Ordering::AcqRel);
         assert_eq!(active_primed_observer_generation(42), None);
         assert_eq!(active_geometry_observer_generation(42), None);
+        assert_eq!(active_window_parent_observer_generation(42), None);
         assert_eq!(active_focused_element_observer_state(42), None);
 
         *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = prev;

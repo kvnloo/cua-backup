@@ -1075,7 +1075,7 @@ where
 }
 
 pub(crate) fn gate_run_error_stop(err: GateRunError) -> &'static str {
-    use crate::ax::exact_target::{GATE_PHASE_AX, GATE_PHASE_SESSION_LOCK};
+    use crate::ax::exact_target::{GATE_PHASE_AX, GATE_PHASE_INIT, GATE_PHASE_SESSION_LOCK};
     match err {
         GateRunError::Busy { .. } => "slot_busy",
         GateRunError::TimedOut {
@@ -1086,6 +1086,8 @@ pub(crate) fn gate_run_error_stop(err: GateRunError) -> &'static str {
                 "hard_timeout_ax"
             } else if phase == GATE_PHASE_SESSION_LOCK {
                 "hard_timeout_lock"
+            } else if phase == GATE_PHASE_INIT {
+                "hard_timeout_init"
             } else {
                 "hard_timeout_ws"
             }
@@ -1109,7 +1111,7 @@ fn windowserver_busy_refusal(pid: i32, window_id: u32, reason: &str) -> Refusal 
 }
 
 pub(crate) fn gate_run_error_to_refusal(pid: i32, window_id: u32, err: GateRunError) -> Refusal {
-    use crate::ax::exact_target::{GATE_PHASE_AX, GATE_PHASE_SESSION_LOCK};
+    use crate::ax::exact_target::{GATE_PHASE_AX, GATE_PHASE_INIT, GATE_PHASE_SESSION_LOCK};
     use cua_driver_core::background_input::{refusal_codes, BackgroundRefusal};
     match err {
         GateRunError::Busy {
@@ -1156,6 +1158,8 @@ pub(crate) fn gate_run_error_to_refusal(pid: i32, window_id: u32, err: GateRunEr
         GateRunError::TimedOut { phase, .. } => {
             let detail = if phase == GATE_PHASE_SESSION_LOCK {
                 "session lock-state probe"
+            } else if phase == GATE_PHASE_INIT {
+                "background gate startup"
             } else {
                 "WindowServer lookup"
             };
@@ -2316,7 +2320,7 @@ pub(crate) async fn gate_background_window(
     .await
 }
 
-fn zero_budget_gate_error(initial_ax: Option<&PreGatheredAx>) -> GateRunError {
+pub(super) fn zero_budget_gate_error(initial_ax: Option<&PreGatheredAx>) -> GateRunError {
     use crate::ax::exact_target::{
         GATE_PHASE_AX, GATE_PHASE_SESSION_LOCK, GATE_PHASE_WINDOWSERVER,
     };
@@ -4719,7 +4723,8 @@ mod element_disabled_tests {
             GATE_HARD_DEADLINE,
         };
         use crate::ax::exact_target::{
-            AxBackgroundFacts, GATE_PHASE_AX, GATE_PHASE_SESSION_LOCK, GATE_PHASE_WINDOWSERVER,
+            AxBackgroundFacts, GATE_PHASE_AX, GATE_PHASE_INIT, GATE_PHASE_SESSION_LOCK,
+            GATE_PHASE_WINDOWSERVER,
         };
         use crate::ax::responsiveness::AxIpcStop;
         use cua_driver_core::background_input::{BackgroundAction, ElementAncestry};
@@ -4744,6 +4749,10 @@ mod element_disabled_tests {
             },
             GateRunError::TimedOut {
                 phase: GATE_PHASE_SESSION_LOCK,
+                saw_unresponsive: false,
+            },
+            GateRunError::TimedOut {
+                phase: GATE_PHASE_INIT,
                 saw_unresponsive: false,
             },
             GateRunError::TimedOut {
@@ -4833,6 +4842,32 @@ mod element_disabled_tests {
         assert!(refused.is_err(), "expired anchor must return refusal");
         assert_eq!(telemetry.gathers, 0);
         assert_eq!(telemetry.stop, Some("hard_timeout_ws"));
+
+        // Pre-start timeouts keep `windowserver_busy` (`retryable: true`) with a distinct stop label.
+        let init_timeout = GateRunError::TimedOut {
+            phase: GATE_PHASE_INIT,
+            saw_unresponsive: false,
+        };
+        assert_eq!(
+            super::gate_run_error_stop(init_timeout),
+            "hard_timeout_init"
+        );
+        let init_refusal = gate_run_error_to_refusal(42, 7, init_timeout);
+        let init_fields = init_refusal.fields();
+        assert_eq!(init_fields["code"], super::WINDOWSERVER_BUSY);
+        assert_eq!(init_fields["retryable"], true);
+        assert_eq!(init_fields["effect"], "refused");
+        assert!(init_fields["reason"]
+            .as_str()
+            .unwrap()
+            .contains("background gate startup"));
+        assert_eq!(
+            super::gate_run_error_stop(GateRunError::TimedOut {
+                phase: GATE_PHASE_INIT,
+                saw_unresponsive: true,
+            }),
+            "hard_timeout_ax"
+        );
     }
 
     #[test]

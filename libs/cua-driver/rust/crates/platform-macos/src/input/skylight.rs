@@ -1283,7 +1283,11 @@ impl ManagedDisplaySpaces {
 
 /// Safety TTL for cached managed-display Space metadata while workspace Space,
 /// session-activation, and display-reconfiguration observers are installed.
-const MANAGED_SPACE_CACHE_TTL: Duration = Duration::from_secs(60);
+const MANAGED_SPACE_CACHE_TTL: Duration = Duration::from_secs(300);
+
+fn managed_space_cache_ttl() -> Duration {
+    crate::capture::jittered_observer_ttl(MANAGED_SPACE_CACHE_TTL)
+}
 
 #[derive(Clone)]
 struct CachedManagedSpaces {
@@ -1340,6 +1344,7 @@ pub(crate) fn invalidate_space_cache() {
     lock_managed_space_cache(managed_space_cache()).invalidate();
     crate::windows::invalidate_window_description_cache();
     invalidate_primed_key_windows();
+    crate::capture::invalidate_window_parent_cache();
 }
 
 fn cached_all_displays_single_space_at(
@@ -1656,7 +1661,7 @@ impl SpaceQuery {
         ensure_active_space_observer();
         let (current_space_id, managed) = managed_spaces_snapshot_with(
             managed_space_cache(),
-            MANAGED_SPACE_CACHE_TTL,
+            managed_space_cache_ttl(),
             Instant::now,
             || {
                 let managed = load_managed_display_spaces(connection_id);
@@ -1695,7 +1700,7 @@ impl SpaceQuery {
     pub(crate) fn cached_all_displays_single_space() -> bool {
         cached_all_displays_single_space_at(
             managed_space_cache(),
-            MANAGED_SPACE_CACHE_TTL,
+            managed_space_cache_ttl(),
             Instant::now(),
         )
     }
@@ -3755,7 +3760,9 @@ mod key_prime_tests {
         let clock = Cell::new(t0);
         let fetches = Cell::new(0u32);
         let ttl = MANAGED_SPACE_CACHE_TTL;
-        assert_eq!(ttl, Duration::from_secs(60));
+        assert_eq!(ttl, Duration::from_secs(300));
+        let jittered = super::managed_space_cache_ttl();
+        assert!(jittered >= Duration::from_secs(255) && jittered <= Duration::from_secs(345));
 
         // Before observer installation, reads always fetch live and do not cache.
         for _ in 0..2 {

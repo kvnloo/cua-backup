@@ -721,14 +721,195 @@ fn display_candidate_from_id_and_frame(
 /// Safety TTL for cached active-display geometry when a process does not spin
 /// a `CFRunLoop` or cannot register `CGDisplayRegisterReconfigurationCallback`.
 const ACTIVE_DISPLAY_CACHE_TTL: Duration = Duration::from_secs(5);
+/// Result of a deadline-bounded single-flight lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Bounded<T> {
+    Ready(T),
+    TimedOut,
+}
+
+struct FlightEntry<F, T> {
+    fence: F,
+    /// `None` while the leader is running, `Some(Some(val))` on completion, and
+    /// `Some(None)` if the leader panicked so waiters retry and elect a new leader.
+    result: Mutex<Option<Option<T>>>,
+    done: Condvar,
+}
+
+/// Generation-fenced, keyed single-flight coordinator for blocking lookups.
+///
+/// Concurrent callers sharing the same `(key, fence)` wait on one leader
+/// instead of issuing duplicate IPCs. Callers observing a newer `fence` after
+/// an invalidation bypass the stale flight and elect a fresh leader. When a
+/// `deadline` is supplied, waiters wake and return [`Bounded::TimedOut`]
+/// instead of remaining parked on a stalled leader.
+pub(crate) struct KeyedSingleFlight<K, F, T> {
+    flights: Mutex<HashMap<K, Arc<FlightEntry<F, T>>>>,
+}
+
+impl<K, F, T> KeyedSingleFlight<K, F, T>
+where
+    K: Eq + Hash + Clone,
+    F: Copy + Eq,
+    T: Clone,
+{
+    pub(crate) fn new() -> Self {
+        Self {
+            flights: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flight_holders(&self, key: &K) -> usize {
+        self.flights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .map_or(0, Arc::strong_count)
+    }
+
+    pub(crate) fn run_until(
+        &self,
+        key: K,
+        deadline: Option<Instant>,
+        mut current_fence: impl FnMut() -> F,
+        fetch: impl FnOnce() -> T,
+    ) -> Bounded<T> {
+        struct LeaderCleanup<'a, K: Eq + Hash, F, T> {
+            flights: &'a Mutex<HashMap<K, Arc<FlightEntry<F, T>>>>,
+            key: K,
+            entry: Arc<FlightEntry<F, T>>,
+            completed: bool,
+        }
+        impl<K: Eq + Hash, F, T> Drop for LeaderCleanup<'_, K, F, T> {
+            fn drop(&mut self) {
+                if self.completed {
+                    return;
+                }
+                {
+                    let mut guard = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard
+                        .get(&self.key)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &self.entry))
+                    {
+                        guard.remove(&self.key);
+                    }
+                }
+                let mut res = self.entry.result.lock().unwrap_or_else(|e| e.into_inner());
+                if res.is_none() {
+                    *res = Some(None);
+                }
+                self.entry.done.notify_all();
+            }
+        }
+
+        let mut fetch = Some(fetch);
+        loop {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Bounded::TimedOut;
+            }
+            let fence = current_fence();
+            let (entry, is_leader) = {
+                let mut guard = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = guard.get(&key).filter(|e| e.fence == fence) {
+                    (Arc::clone(existing), false)
+                } else {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        return Bounded::TimedOut;
+                    }
+                    let created = Arc::new(FlightEntry {
+                        fence,
+                        result: Mutex::new(None),
+                        done: Condvar::new(),
+                    });
+                    guard.insert(key.clone(), Arc::clone(&created));
+                    (created, true)
+                }
+            };
+            if is_leader {
+                let mut cleanup = LeaderCleanup {
+                    flights: &self.flights,
+                    key: key.clone(),
+                    entry: Arc::clone(&entry),
+                    completed: false,
+                };
+                let value = fetch.take().expect("leader invokes fetch once")();
+                {
+                    let mut res = entry.result.lock().unwrap_or_else(|e| e.into_inner());
+                    *res = Some(Some(value.clone()));
+                }
+                {
+                    let mut guard = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &entry)) {
+                        guard.remove(&key);
+                    }
+                }
+                cleanup.completed = true;
+                entry.done.notify_all();
+                return Bounded::Ready(value);
+            }
+            let mut res = entry.result.lock().unwrap_or_else(|e| e.into_inner());
+            while res.is_none() {
+                match deadline {
+                    Some(d) => {
+                        let Some(remaining) = d.checked_duration_since(Instant::now()) else {
+                            return Bounded::TimedOut;
+                        };
+                        if remaining.is_zero() {
+                            return Bounded::TimedOut;
+                        }
+                        let (guard, timeout) = entry
+                            .done
+                            .wait_timeout(res, remaining)
+                            .unwrap_or_else(|e| e.into_inner());
+                        res = guard;
+                        if res.is_none() && timeout.timed_out() {
+                            return Bounded::TimedOut;
+                        }
+                    }
+                    None => {
+                        res = entry.done.wait(res).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+            }
+            if let Some(Some(value)) = res.as_ref() {
+                return Bounded::Ready(value.clone());
+            }
+        }
+    }
+}
+
+/// Scale an observer-backed safety TTL by a deterministic per-process factor in
+/// `[0.85, 1.15]` (`±15%`) so co-located processes do not expire caches in
+/// lockstep.
+pub(crate) fn jittered_observer_ttl(base: Duration) -> Duration {
+    jittered_observer_ttl_for_pid(base, std::process::id())
+}
+
+fn jittered_observer_ttl_for_pid(base: Duration, pid: u32) -> Duration {
+    // SplitMix64 finalizer spreads consecutive PIDs uniformly across 85..=115%.
+    let mut z = u64::from(pid).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    let pct = 85u128 + u128::from(z % 31);
+    let nanos = base.as_nanos().saturating_mul(pct) / 100;
+    let secs = nanos / 1_000_000_000;
+    if secs > u128::from(u64::MAX) {
+        Duration::MAX
+    } else {
+        Duration::new(secs as u64, (nanos % 1_000_000_000) as u32)
+    }
+}
+
 /// Observer-backed TTL when `CGDisplayRegisterReconfigurationCallback` is
 /// registered and the main run loop is pumped (matching the Space and
-/// screen-lock caches).
-const ACTIVE_DISPLAY_CACHE_OBSERVER_TTL: Duration = Duration::from_secs(60);
+/// window-parent caches).
+const ACTIVE_DISPLAY_CACHE_OBSERVER_TTL: Duration = Duration::from_secs(300);
 
 fn active_display_cache_ttl(callback_registered: bool, main_queue_available: bool) -> Duration {
     if callback_registered && main_queue_available {
-        ACTIVE_DISPLAY_CACHE_OBSERVER_TTL
+        jittered_observer_ttl(ACTIVE_DISPLAY_CACHE_OBSERVER_TTL)
     } else {
         ACTIVE_DISPLAY_CACHE_TTL
     }
@@ -801,33 +982,48 @@ unsafe extern "C" fn display_reconfiguration_callback(
     crate::events::note_displays();
 }
 
-pub(crate) fn ensure_display_reconfiguration_callback() -> bool {
-    if !crate::session::has_graphic_access() {
+fn ensure_display_reconfiguration_callback_with(
+    registered: &OnceLock<bool>,
+    has_graphic_access: impl FnOnce() -> bool,
+    register: impl FnOnce() -> bool,
+) -> bool {
+    if registered.get() == Some(&true) {
+        return true;
+    }
+    if !has_graphic_access() {
         return false;
     }
+    *registered.get_or_init(register)
+}
+
+pub(crate) fn ensure_display_reconfiguration_callback() -> bool {
     static REGISTERED: OnceLock<bool> = OnceLock::new();
-    *REGISTERED.get_or_init(|| {
-        // SAFETY: `display_reconfiguration_callback` is a stateless `extern "C"`
-        // function that only clears process-local cache mutexes (releasing any
-        // evicted ScreenCaptureKit snapshot outside the lock inside an
-        // autorelease pool, without making any CoreGraphics calls) and never
-        // dereferences `user_info`.
-        let status = unsafe {
-            core_graphics::display::CGDisplayRegisterReconfigurationCallback(
-                display_reconfiguration_callback,
-                std::ptr::null(),
-            )
-        };
-        if status != 0 {
-            tracing::debug!(
-                status,
-                "CGDisplayRegisterReconfigurationCallback failed; relying on TTL-bounded display cache"
-            );
-            false
-        } else {
-            true
-        }
-    })
+    ensure_display_reconfiguration_callback_with(
+        &REGISTERED,
+        crate::session::has_graphic_access,
+        || {
+            // SAFETY: `display_reconfiguration_callback` is a stateless `extern "C"`
+            // function that only clears process-local cache mutexes (releasing any
+            // evicted ScreenCaptureKit snapshot outside the lock inside an
+            // autorelease pool, without making any CoreGraphics calls) and never
+            // dereferences `user_info`.
+            let status = unsafe {
+                core_graphics::display::CGDisplayRegisterReconfigurationCallback(
+                    display_reconfiguration_callback,
+                    std::ptr::null(),
+                )
+            };
+            if status != 0 {
+                tracing::debug!(
+                    status,
+                    "CGDisplayRegisterReconfigurationCallback failed; relying on TTL-bounded display cache"
+                );
+                false
+            } else {
+                true
+            }
+        },
+    )
 }
 
 #[cfg(test)]
@@ -836,6 +1032,72 @@ pub(crate) fn trigger_display_reconfiguration_for_test() {
     unsafe { display_reconfiguration_callback(1, 0, std::ptr::null()) };
 }
 
+type ActiveDisplayFlights = KeyedSingleFlight<(), u64, Option<(u32, Vec<DisplayCandidate>)>>;
+
+fn active_display_flights() -> &'static ActiveDisplayFlights {
+    static FLIGHTS: OnceLock<ActiveDisplayFlights> = OnceLock::new();
+    FLIGHTS.get_or_init(KeyedSingleFlight::new)
+}
+
+fn lookup_active_display_snapshot(
+    cache: &ActiveDisplayCache,
+    ttl: Duration,
+    current: Instant,
+) -> Option<(u32, Vec<DisplayCandidate>)> {
+    let entry = cache.entry.as_ref()?;
+    let age = current
+        .checked_duration_since(entry.fetched_at)
+        .unwrap_or(Duration::ZERO);
+    (age < ttl).then(|| (entry.main_display_id, entry.candidates.clone()))
+}
+
+fn active_display_snapshot_with_flight<N, F>(
+    cache: &Mutex<ActiveDisplayCache>,
+    flights: &ActiveDisplayFlights,
+    ttl: Duration,
+    deadline: Option<Instant>,
+    now: N,
+    fetch: F,
+) -> Bounded<Option<(u32, Vec<DisplayCandidate>)>>
+where
+    N: Fn() -> Instant,
+    F: FnOnce() -> Option<(u32, Vec<DisplayCandidate>)>,
+{
+    let hit = {
+        let guard = lock_active_display_cache(cache);
+        lookup_active_display_snapshot(&guard, ttl, now())
+    };
+    if let Some(cached) = hit {
+        return Bounded::Ready(Some(cached));
+    }
+    flights.run_until(
+        (),
+        deadline,
+        || lock_active_display_cache(cache).generation,
+        move || {
+            let generation = {
+                let guard = lock_active_display_cache(cache);
+                if let Some(cached) = lookup_active_display_snapshot(&guard, ttl, now()) {
+                    return Some(cached);
+                }
+                guard.generation
+            };
+            let snapshot = fetch()?;
+            let fetched_at = now();
+            let mut guard = lock_active_display_cache(cache);
+            if guard.generation == generation {
+                guard.entry = Some(ActiveDisplaySnapshot {
+                    fetched_at,
+                    main_display_id: snapshot.0,
+                    candidates: snapshot.1.clone(),
+                });
+            }
+            Some(snapshot)
+        },
+    )
+}
+
+#[cfg(test)]
 fn active_display_snapshot_with<N, F>(
     cache: &Mutex<ActiveDisplayCache>,
     ttl: Duration,
@@ -846,30 +1108,11 @@ where
     N: Fn() -> Instant,
     F: FnOnce() -> Option<(u32, Vec<DisplayCandidate>)>,
 {
-    let generation = {
-        let guard = lock_active_display_cache(cache);
-        let current = now();
-        if let Some(entry) = guard.entry.as_ref() {
-            let age = current
-                .checked_duration_since(entry.fetched_at)
-                .unwrap_or(Duration::ZERO);
-            if age < ttl {
-                return Some((entry.main_display_id, entry.candidates.clone()));
-            }
-        }
-        guard.generation
-    };
-    let snapshot = fetch()?;
-    let fetched_at = now();
-    let mut guard = lock_active_display_cache(cache);
-    if guard.generation == generation {
-        guard.entry = Some(ActiveDisplaySnapshot {
-            fetched_at,
-            main_display_id: snapshot.0,
-            candidates: snapshot.1.clone(),
-        });
+    let flights = ActiveDisplayFlights::new();
+    match active_display_snapshot_with_flight(cache, &flights, ttl, None, now, fetch) {
+        Bounded::Ready(snapshot) => snapshot,
+        Bounded::TimedOut => None,
     }
-    Some(snapshot)
 }
 
 fn fetch_active_display_snapshot() -> Option<(u32, Vec<DisplayCandidate>)> {
@@ -894,19 +1137,34 @@ fn fetch_active_display_snapshot() -> Option<(u32, Vec<DisplayCandidate>)> {
     Some((current_main_display_id(), candidates))
 }
 
-fn active_display_snapshot() -> (u32, Vec<DisplayCandidate>) {
+fn active_display_snapshot_within(
+    deadline: Option<Instant>,
+) -> Bounded<(u32, Vec<DisplayCandidate>)> {
     let callback_registered = ensure_display_reconfiguration_callback();
     let ttl = active_display_cache_ttl(
         callback_registered,
         crate::ax::main_thread::main_queue_available(),
     );
-    active_display_snapshot_with(
+    match active_display_snapshot_with_flight(
         active_display_cache(),
+        active_display_flights(),
         ttl,
+        deadline,
         Instant::now,
         fetch_active_display_snapshot,
-    )
-    .unwrap_or_else(|| (current_main_display_id(), Vec::new()))
+    ) {
+        Bounded::Ready(snapshot) => {
+            Bounded::Ready(snapshot.unwrap_or_else(|| (current_main_display_id(), Vec::new())))
+        }
+        Bounded::TimedOut => Bounded::TimedOut,
+    }
+}
+
+fn active_display_snapshot() -> (u32, Vec<DisplayCandidate>) {
+    match active_display_snapshot_within(None) {
+        Bounded::Ready(snapshot) => snapshot,
+        Bounded::TimedOut => (current_main_display_id(), Vec::new()),
+    }
 }
 
 fn current_window_capture_description_and_identity(
@@ -938,27 +1196,41 @@ fn resolve_window_capture_identity_with(
     }
 }
 
-fn window_capture_identity(
+fn window_capture_identity_within(
     info: &crate::windows::WindowDescription,
     mode: WindowCaptureMode,
-) -> WindowCaptureIdentity {
+    deadline: Option<Instant>,
+) -> Bounded<WindowCaptureIdentity> {
     let frame = screencapturekit::cg::CGRect::new(
         info.bounds.x,
         info.bounds.y,
         info.bounds.width,
         info.bounds.height,
     );
-    let (main_display_id, candidates) = active_display_snapshot();
+    let Bounded::Ready((main_display_id, candidates)) = active_display_snapshot_within(deadline)
+    else {
+        return Bounded::TimedOut;
+    };
     let display =
         window_display_binding(mode, info.is_on_screen, frame, &candidates, main_display_id);
-    WindowCaptureIdentity::new(
+    Bounded::Ready(WindowCaptureIdentity::new(
         mode,
         info.pid,
         info.layer,
         info.is_on_screen,
         frame,
         display,
-    )
+    ))
+}
+
+fn window_capture_identity(
+    info: &crate::windows::WindowDescription,
+    mode: WindowCaptureMode,
+) -> WindowCaptureIdentity {
+    match window_capture_identity_within(info, mode, None) {
+        Bounded::Ready(identity) => identity,
+        Bounded::TimedOut => unreachable!("unbounded display snapshot cannot time out"),
+    }
 }
 
 /// Pixels per point of the display a window is on.
@@ -982,16 +1254,24 @@ pub(crate) struct CachedWindowDimensions {
 /// with no screen read, AX query, or second window lookup on a warm hit;
 /// background callers must also verify `verified_snapshot` along with consent,
 /// Screen Recording, parent-window, and panel guards (matching
-/// [`computed_window_size`]).
-pub(crate) fn cached_window_dimensions(
+/// [`computed_window_size_within`]).
+pub(crate) fn cached_window_dimensions_within(
     info: &crate::windows::WindowDescription,
-) -> Option<CachedWindowDimensions> {
+    deadline: Option<Instant>,
+) -> Bounded<Option<CachedWindowDimensions>> {
     let mode = WindowCaptureMode::Snapshot;
-    let plan = lock_window_plan_cache().get_cloned_at(&(info.window_id, mode), Instant::now())?;
-    (plan.identity == window_capture_identity(info, mode)).then(|| CachedWindowDimensions {
+    let Some(plan) =
+        lock_window_plan_cache().get_cloned_at(&(info.window_id, mode), Instant::now())
+    else {
+        return Bounded::Ready(None);
+    };
+    let Bounded::Ready(identity) = window_capture_identity_within(info, mode, deadline) else {
+        return Bounded::TimedOut;
+    };
+    Bounded::Ready((plan.identity == identity).then(|| CachedWindowDimensions {
         size: (plan.config.width(), plan.config.height()),
-        verified_snapshot: plan.verified_snapshot.load(Ordering::Relaxed),
-    })
+        verified_snapshot: plan.verified_snapshot.load(Ordering::Acquire),
+    }))
 }
 
 const WINDOW_PLAN_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -3305,10 +3585,41 @@ where
     }
 }
 
+fn record_verified_snapshot_with(
+    verified_flag: &AtomicBool,
+    identity: WindowCaptureIdentity,
+    verified: bool,
+    verified_window: Option<&crate::windows::WindowDescription>,
+    foreground: bool,
+    warm_parent_cache: bool,
+    warm_parent: impl FnOnce(&crate::windows::WindowDescription),
+) {
+    verified_flag.store(verified, Ordering::Release);
+    if !verified
+        || !warm_parent_cache
+        || foreground
+        || identity.mode != WindowCaptureMode::Snapshot
+        || identity.layer != 0
+    {
+        return;
+    }
+    if let Some(info) = verified_window {
+        if info.window_id != 0
+            && info.pid > 0
+            && info.layer == 0
+            && info.is_on_screen
+            && info.alpha > 0.0
+        {
+            warm_parent(info);
+        }
+    }
+}
+
 fn capture_window_from_plan_validated(
     window_id: u32,
     plan: &WindowCapturePlan,
     max_dim: u32,
+    control: &WindowCaptureFlightControl,
 ) -> anyhow::Result<CaptureIdentityValidation> {
     let result = capture_then_validate_identity(
         plan.identity,
@@ -3318,8 +3629,25 @@ fn capture_window_from_plan_validated(
                 .map(|(info, identity)| (Some(info), identity))
         },
     )?;
-    plan.verified_snapshot
-        .store(result.has_verified_pixels(), Ordering::Relaxed);
+    let verified = result.has_verified_pixels();
+    let verified_window = match &result {
+        CaptureIdentityValidation::Matched(window) => window.verified_window.as_ref(),
+        CaptureIdentityValidation::Changed(_) => None,
+    };
+    let now = Instant::now();
+    let warm_budget = !control.should_skip(now);
+    let warm_deadline = warm_budget.then(|| control.deadline().current());
+    record_verified_snapshot_with(
+        &plan.verified_snapshot,
+        plan.identity,
+        verified,
+        verified_window,
+        cua_driver_core::desktop_state::DesktopMode::foreground(),
+        warm_budget,
+        |info| {
+            let _ = query_window_parent_cached_within(info, warm_deadline);
+        },
+    );
     Ok(result)
 }
 
@@ -3350,7 +3678,7 @@ fn capture_snapshot_from_plan_validated(
     max_dim: u32,
     control: &WindowCaptureFlightControl,
 ) -> anyhow::Result<CaptureIdentityValidation> {
-    let outcome = capture_window_from_plan_validated(window_id, plan, max_dim)?;
+    let outcome = capture_window_from_plan_validated(window_id, plan, max_dim, control)?;
     capture_with_transparent_fallback(plan.source_rect.is_some(), outcome, || {
         if control.should_skip(Instant::now()) {
             return Err(capture_flight_aborted(format!(
@@ -3388,7 +3716,8 @@ fn capture_snapshot_from_plan_validated(
                  capture deadline expired before desktop-independent capture"
             )));
         }
-        let fallback = capture_window_from_plan_validated(window_id, &fallback_plan, max_dim);
+        let fallback =
+            capture_window_from_plan_validated(window_id, &fallback_plan, max_dim, control);
         let fallback_outcome = fallback.map_err(|error| {
             anyhow::anyhow!(
                 "display-cropped capture of window {window_id} was fully transparent; \
@@ -3825,9 +4154,27 @@ where
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowParentScope {
+    /// Connected to an active `AXObserver` for `pid` subscribed to
+    /// `AXWindowCreated`, `AXUIElementDestroyed`, and `AXSheetCreated`, with
+    /// system display, workspace, and Space push invalidators installed.
+    /// Survives unrelated `windows_epoch` bumps.
+    Observed { observer_generation: u64 },
+    /// No active parent-invalidating observer for `pid`; keyed on the global
+    /// `windows_epoch` with the short fallback TTL.
+    Unobserved { windows_epoch: u64 },
+}
+
+impl WindowParentScope {
+    fn is_observed(self) -> bool {
+        matches!(self, Self::Observed { .. })
+    }
+}
+
 struct CachedWindowParent {
     pid: i32,
-    windows_epoch: u64,
+    scope: WindowParentScope,
     fetched_at: Instant,
     /// Cached `query_window_parent` result, including `None` (unavailable or
     /// omitted by WindowServer, which stays fail-closed until invalidated or
@@ -3883,17 +4230,131 @@ pub(crate) fn invalidate_window_parent(window_id: u32) {
 }
 
 const WINDOW_PARENT_CACHE_TTL: Duration = Duration::from_secs(5);
-const WINDOW_PARENT_CACHE_CONNECTED_TTL: Duration = Duration::from_secs(60);
+const WINDOW_PARENT_CACHE_CONNECTED_TTL: Duration = Duration::from_secs(300);
 const MAX_WINDOW_PARENT_CACHE_ENTRIES: usize = 64;
 
-fn window_parent_cache_ttl(connected: bool) -> Duration {
-    if connected {
-        WINDOW_PARENT_CACHE_CONNECTED_TTL
+type WindowParentFlights =
+    KeyedSingleFlight<u32, (u64, i32, WindowParentScope), Option<Option<u32>>>;
+
+fn window_parent_flights() -> &'static WindowParentFlights {
+    static FLIGHTS: OnceLock<WindowParentFlights> = OnceLock::new();
+    FLIGHTS.get_or_init(KeyedSingleFlight::new)
+}
+
+fn ensure_window_parent_observers() -> bool {
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.load(Ordering::Acquire) {
+        return true;
+    }
+    let display_ok = ensure_display_reconfiguration_callback();
+    let workspace_ok = crate::apps::ensure_frontmost_pid_observer();
+    let space_ok = crate::input::skylight::ensure_active_space_observer();
+    if display_ok && workspace_ok && space_ok {
+        if !INSTALLED.swap(true, Ordering::AcqRel) {
+            window_parent_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .invalidate_all();
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn window_parent_cache_ttl(observer_backed: bool) -> Duration {
+    if observer_backed {
+        jittered_observer_ttl(WINDOW_PARENT_CACHE_CONNECTED_TTL)
     } else {
         WINDOW_PARENT_CACHE_TTL
     }
 }
 
+fn lookup_cached_window_parent(
+    cache: &WindowParentCache,
+    window_id: u32,
+    pid: i32,
+    scope: WindowParentScope,
+    ttl: Duration,
+    now: Instant,
+) -> Option<Option<Option<u32>>> {
+    let entry = cache.entries.get(&window_id)?;
+    (entry.pid == pid
+        && entry.scope == scope
+        && now
+            .checked_duration_since(entry.fetched_at)
+            .unwrap_or(Duration::ZERO)
+            < ttl)
+        .then_some(entry.parent)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cached_window_parent_with_flight(
+    cache: &Mutex<WindowParentCache>,
+    flights: &WindowParentFlights,
+    window_id: u32,
+    pid: i32,
+    scope: WindowParentScope,
+    ttl: Duration,
+    deadline: Option<Instant>,
+    now: impl Fn() -> Instant,
+    query: impl FnOnce(u32) -> Option<Option<u32>>,
+) -> Bounded<Option<Option<u32>>> {
+    let hit = {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        lookup_cached_window_parent(&guard, window_id, pid, scope, ttl, now())
+    };
+    if let Some(cached) = hit {
+        return Bounded::Ready(cached);
+    }
+    flights.run_until(
+        window_id,
+        deadline,
+        || {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.generation, pid, scope)
+        },
+        move || {
+            let start_generation = {
+                let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(cached) =
+                    lookup_cached_window_parent(&guard, window_id, pid, scope, ttl, now())
+                {
+                    return cached;
+                }
+                guard.generation
+            };
+            let result = query(window_id);
+            let fetched_at = now();
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.generation == start_generation {
+                if !guard.entries.contains_key(&window_id)
+                    && guard.entries.len() >= MAX_WINDOW_PARENT_CACHE_ENTRIES
+                {
+                    if let Some((&oldest, _)) = guard
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.fetched_at)
+                    {
+                        guard.entries.remove(&oldest);
+                    }
+                }
+                guard.entries.insert(
+                    window_id,
+                    CachedWindowParent {
+                        pid,
+                        scope,
+                        fetched_at,
+                        parent: result,
+                    },
+                );
+            }
+            result
+        },
+    )
+}
+
+#[cfg(test)]
 fn cached_window_parent_with(
     cache: &Mutex<WindowParentCache>,
     window_id: u32,
@@ -3903,65 +4364,93 @@ fn cached_window_parent_with(
     now: Instant,
     query: impl FnOnce(u32) -> Option<Option<u32>>,
 ) -> Option<Option<u32>> {
-    let start_generation = {
-        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.entries.get(&window_id) {
-            if entry.pid == pid
-                && entry.windows_epoch == windows_epoch
-                && now
-                    .checked_duration_since(entry.fetched_at)
-                    .unwrap_or(Duration::ZERO)
-                    < ttl
-            {
-                return entry.parent;
-            }
-        }
-        guard.generation
-    };
-    let result = query(window_id);
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.generation == start_generation {
-        if !guard.entries.contains_key(&window_id)
-            && guard.entries.len() >= MAX_WINDOW_PARENT_CACHE_ENTRIES
-        {
-            if let Some((&oldest, _)) = guard
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.fetched_at)
-            {
-                guard.entries.remove(&oldest);
-            }
-        }
-        guard.entries.insert(
-            window_id,
-            CachedWindowParent {
-                pid,
-                windows_epoch,
-                fetched_at: now,
-                parent: result,
-            },
-        );
+    let flights = WindowParentFlights::new();
+    match cached_window_parent_with_flight(
+        cache,
+        &flights,
+        window_id,
+        pid,
+        WindowParentScope::Unobserved { windows_epoch },
+        ttl,
+        None,
+        || now,
+        query,
+    ) {
+        Bounded::Ready(parent) => parent,
+        Bounded::TimedOut => None,
     }
-    result
 }
 
-/// Look up `window`'s WindowServer parent id via the `(window_id, pid,
-/// windows_epoch)` cache without guessing from the window title, so titled
+fn current_window_parent_scope(pid: i32) -> (WindowParentScope, Duration) {
+    let observers_ready = ensure_window_parent_observers();
+    let snap = cua_driver_core::desktop_state::desktop().snapshot();
+    // Capture `observer_generation` strictly before any WindowServer query so
+    // an entry read prior to observer attachment can never be stamped with a
+    // later generation.
+    let scope = if observers_ready && snap.connected && pid > 0 {
+        match crate::events::active_window_parent_observer_generation(pid as u32) {
+            Some(observer_generation) => WindowParentScope::Observed {
+                observer_generation,
+            },
+            None => WindowParentScope::Unobserved {
+                windows_epoch: snap.windows_epoch,
+            },
+        }
+    } else {
+        WindowParentScope::Unobserved {
+            windows_epoch: snap.windows_epoch,
+        }
+    };
+    (scope, window_parent_cache_ttl(scope.is_observed()))
+}
+
+/// Look up `window`'s WindowServer parent id via the single-flight,
+/// observer-scoped cache without guessing from the window title, so titled
 /// AppKit/Chromium/Electron child and modal windows still get accurate
 /// parent checks (#9254).
-pub(crate) fn query_window_parent_cached(
+pub(crate) fn query_window_parent_cached_within(
     window: &crate::windows::WindowDescription,
-) -> Option<Option<u32>> {
-    let snap = cua_driver_core::desktop_state::desktop().snapshot();
-    cached_window_parent_with(
+    deadline: Option<Instant>,
+) -> Bounded<Option<Option<u32>>> {
+    let (scope, ttl) = current_window_parent_scope(window.pid);
+    cached_window_parent_with_flight(
         window_parent_cache(),
+        window_parent_flights(),
         window.window_id,
         window.pid,
-        snap.windows_epoch,
-        window_parent_cache_ttl(snap.connected),
-        Instant::now(),
+        scope,
+        ttl,
+        deadline,
+        Instant::now,
         crate::input::skylight::query_window_parent,
     )
+}
+
+#[cfg(test)]
+pub(crate) fn seed_window_parent_for_test(window_id: u32, pid: i32, parent: Option<Option<u32>>) {
+    let mut guard = window_parent_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.entries.insert(
+        window_id,
+        CachedWindowParent {
+            pid,
+            scope: WindowParentScope::Observed {
+                observer_generation: 1,
+            },
+            fetched_at: Instant::now(),
+            parent,
+        },
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn has_cached_window_parent_for_test(window_id: u32) -> bool {
+    window_parent_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entries
+        .contains_key(&window_id)
 }
 
 /// Work out the native pixel size and scale (exactly 1.0 or 2.0) a capture of
@@ -3971,27 +4460,44 @@ pub(crate) fn query_window_parent_cached(
 /// not follow from its bounds with certainty, or a capture would be refused
 /// for a missing consent or Screen Recording grant. The capture then answers,
 /// with its own error where it has one. Checks run cheapest first.
-pub(crate) fn computed_window_size(
+pub(crate) fn computed_window_size_within(
     window: &crate::windows::WindowDescription,
-) -> Option<((u32, u32), f64)> {
-    let (main_display_id, candidates) = active_display_snapshot();
-    let size = computed_window_size_in(window, &candidates, main_display_id, |display_id| {
+    deadline: Option<Instant>,
+) -> Bounded<Option<((u32, u32), f64)>> {
+    let Bounded::Ready((main_display_id, candidates)) = active_display_snapshot_within(deadline)
+    else {
+        return Bounded::TimedOut;
+    };
+    let Some(size) = computed_window_size_in(window, &candidates, main_display_id, |display_id| {
         candidates
             .iter()
             .find(|candidate| candidate.display_id == display_id)
             .and_then(|candidate| candidate.known_scale)
-    })?;
+    }) else {
+        return Bounded::Ready(None);
+    };
     // Attached sheets and child windows, and Open/Save panels, are the
     // surfaces a capture has shown as something other than their bounds
     // (#2237, #9254).
+    let Bounded::Ready(parent) = query_window_parent_cached_within(window, deadline) else {
+        return Bounded::TimedOut;
+    };
     let certain = window_size_is_certain(
-        || query_window_parent_cached(window),
+        || parent,
         || crate::windows::on_current_space_for_description(window),
         || crate::windows::is_open_save_panel(window),
         || refuse_without_direct_capture_consent().is_ok(),
         crate::permissions::status::screen_recording_granted_cached,
     );
-    certain.then_some(size)
+    Bounded::Ready(certain.then_some(size))
+}
+
+#[cfg(test)]
+fn computed_window_size(window: &crate::windows::WindowDescription) -> Option<((u32, u32), f64)> {
+    match computed_window_size_within(window, None) {
+        Bounded::Ready(size) => size,
+        Bounded::TimedOut => None,
+    }
 }
 
 fn window_size_is_certain(
@@ -9856,7 +10362,12 @@ mod tests {
         let short_ttl = window_parent_cache_ttl(false);
         let long_ttl = window_parent_cache_ttl(true);
         assert_eq!(short_ttl, WINDOW_PARENT_CACHE_TTL);
-        assert_eq!(long_ttl, WINDOW_PARENT_CACHE_CONNECTED_TTL);
+        assert_eq!(WINDOW_PARENT_CACHE_CONNECTED_TTL, Duration::from_secs(300));
+        assert_eq!(
+            long_ttl,
+            jittered_observer_ttl(WINDOW_PARENT_CACHE_CONNECTED_TTL)
+        );
+        assert!(long_ttl >= Duration::from_secs(255) && long_ttl <= Duration::from_secs(345));
 
         let cache = Mutex::new(WindowParentCache::new());
         let t0 = Instant::now();
@@ -9975,7 +10486,7 @@ mod tests {
                 51,
                 2,
                 long_ttl,
-                t0 + Duration::from_secs(75),
+                t0 + Duration::from_secs(10) + long_ttl,
                 |_| {
                     queries.set(queries.get() + 1);
                     Some(Some(12))
@@ -10050,9 +10561,10 @@ mod tests {
             active_display_cache_ttl(false, true),
             ACTIVE_DISPLAY_CACHE_TTL
         );
+        assert_eq!(ACTIVE_DISPLAY_CACHE_OBSERVER_TTL, Duration::from_secs(300));
         assert_eq!(
             active_display_cache_ttl(true, true),
-            ACTIVE_DISPLAY_CACHE_OBSERVER_TTL
+            jittered_observer_ttl(ACTIVE_DISPLAY_CACHE_OBSERVER_TTL)
         );
 
         let before = display_reconfig_generation();
@@ -10174,6 +10686,487 @@ mod tests {
         assert!(lock_active_display_cache(active_display_cache())
             .entry
             .is_none());
+    }
+
+    #[test]
+    fn window_parent_cache_observed_scope_survives_epoch_and_invalidates_precisely() {
+        let cache = Mutex::new(WindowParentCache::new());
+        let flights = WindowParentFlights::new();
+        let t0 = Instant::now();
+        let observed_ttl = window_parent_cache_ttl(true);
+        let queries = Cell::new(0u32);
+
+        // Populate under observed scope (pid=50, obs_gen=7).
+        assert_eq!(
+            cached_window_parent_with_flight(
+                &cache,
+                &flights,
+                42,
+                50,
+                WindowParentScope::Observed {
+                    observer_generation: 7,
+                },
+                observed_ttl,
+                None,
+                || t0,
+                |_| {
+                    queries.set(queries.get() + 1);
+                    Some(None)
+                },
+            ),
+            Bounded::Ready(Some(None))
+        );
+        // Unrelated desktop `windows_epoch` bumps do not change `Observed` scope.
+        assert_eq!(
+            cached_window_parent_with_flight(
+                &cache,
+                &flights,
+                42,
+                50,
+                WindowParentScope::Observed {
+                    observer_generation: 7,
+                },
+                observed_ttl,
+                None,
+                || t0 + Duration::from_secs(200),
+                |_| panic!("observed entry must stay warm within jittered 300 s TTL"),
+            ),
+            Bounded::Ready(Some(None))
+        );
+        // Falling back to Unobserved does NOT reuse an Observed entry.
+        assert_eq!(
+            cached_window_parent_with_flight(
+                &cache,
+                &flights,
+                42,
+                50,
+                WindowParentScope::Unobserved { windows_epoch: 1 },
+                WINDOW_PARENT_CACHE_TTL,
+                None,
+                || t0 + Duration::from_secs(1),
+                |_| {
+                    queries.set(queries.get() + 1);
+                    Some(Some(99))
+                },
+            ),
+            Bounded::Ready(Some(Some(99)))
+        );
+        // Conversely, attaching an observer does NOT promote an Unobserved entry.
+        assert_eq!(
+            cached_window_parent_with_flight(
+                &cache,
+                &flights,
+                42,
+                50,
+                WindowParentScope::Observed {
+                    observer_generation: 7,
+                },
+                observed_ttl,
+                None,
+                || t0 + Duration::from_secs(1),
+                |_| {
+                    queries.set(queries.get() + 1);
+                    Some(None)
+                },
+            ),
+            Bounded::Ready(Some(None))
+        );
+        // Observer generation bump misses immediately.
+        assert_eq!(
+            cached_window_parent_with_flight(
+                &cache,
+                &flights,
+                42,
+                50,
+                WindowParentScope::Observed {
+                    observer_generation: 8,
+                },
+                observed_ttl,
+                None,
+                || t0 + Duration::from_secs(1),
+                |_| {
+                    queries.set(queries.get() + 1);
+                    Some(None)
+                },
+            ),
+            Bounded::Ready(Some(None))
+        );
+        // PID change misses immediately even with the same observer generation.
+        assert_eq!(
+            cached_window_parent_with_flight(
+                &cache,
+                &flights,
+                42,
+                51,
+                WindowParentScope::Observed {
+                    observer_generation: 8,
+                },
+                observed_ttl,
+                None,
+                || t0 + Duration::from_secs(1),
+                |_| {
+                    queries.set(queries.get() + 1);
+                    Some(None)
+                },
+            ),
+            Bounded::Ready(Some(None))
+        );
+        // Per-window invalidation and full cache invalidation miss immediately.
+        cache.lock().unwrap().invalidate_window(42);
+        assert_eq!(
+            cached_window_parent_with_flight(
+                &cache,
+                &flights,
+                42,
+                51,
+                WindowParentScope::Observed {
+                    observer_generation: 8,
+                },
+                observed_ttl,
+                None,
+                || t0 + Duration::from_secs(1),
+                |_| {
+                    queries.set(queries.get() + 1);
+                    Some(None)
+                },
+            ),
+            Bounded::Ready(Some(None))
+        );
+        cache.lock().unwrap().invalidate_all();
+        assert_eq!(
+            cached_window_parent_with_flight(
+                &cache,
+                &flights,
+                42,
+                51,
+                WindowParentScope::Observed {
+                    observer_generation: 8,
+                },
+                observed_ttl,
+                None,
+                || t0 + Duration::from_secs(1),
+                |_| {
+                    queries.set(queries.get() + 1);
+                    Some(None)
+                },
+            ),
+            Bounded::Ready(Some(None))
+        );
+        assert_eq!(queries.get(), 7);
+
+        // Workspace window-invalidation and Space invalidation clear the global parent cache.
+        let wid = 0x7FFF_0901;
+        for note in [
+            "NSWorkspaceDidHideApplicationNotification",
+            "NSWorkspaceDidTerminateApplicationNotification",
+            "NSWorkspaceSessionDidBecomeActiveNotification",
+            "NSWorkspaceSessionDidResignActiveNotification",
+        ] {
+            seed_window_parent_for_test(wid, 51, Some(None));
+            crate::apps::handle_workspace_invalidation_notification(note);
+            assert!(
+                !has_cached_window_parent_for_test(wid),
+                "{note} must invalidate WINDOW_PARENT_CACHE"
+            );
+        }
+        seed_window_parent_for_test(wid, 51, Some(None));
+        crate::input::skylight::invalidate_space_cache();
+        assert!(!has_cached_window_parent_for_test(wid));
+    }
+
+    #[test]
+    fn window_parent_and_display_single_flight_coalesce_and_fence_invalidations() {
+        use std::sync::mpsc;
+
+        let cache = Arc::new(Mutex::new(WindowParentCache::new()));
+        let flights = Arc::new(WindowParentFlights::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let scope = WindowParentScope::Observed {
+            observer_generation: 3,
+        };
+        let ttl = Duration::from_secs(300);
+
+        let c1 = Arc::clone(&cache);
+        let f1 = Arc::clone(&flights);
+        let n1 = Arc::clone(&calls);
+        let t1 = std::thread::spawn(move || {
+            cached_window_parent_with_flight(
+                &c1,
+                &f1,
+                77,
+                10,
+                scope,
+                ttl,
+                None,
+                Instant::now,
+                |_| {
+                    n1.fetch_add(1, Ordering::SeqCst);
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    Some(None)
+                },
+            )
+        });
+        entered_rx.recv().expect("leader entered");
+
+        // Second concurrent caller with matching fence joins the in-flight leader.
+        let c2 = Arc::clone(&cache);
+        let f2 = Arc::clone(&flights);
+        let n2 = Arc::clone(&calls);
+        let t2 = std::thread::spawn(move || {
+            cached_window_parent_with_flight(
+                &c2,
+                &f2,
+                77,
+                10,
+                scope,
+                ttl,
+                None,
+                Instant::now,
+                |_| {
+                    n2.fetch_add(1, Ordering::SeqCst);
+                    Some(Some(999))
+                },
+            )
+        });
+        // Third caller with an already-tight deadline wakes on timeout without issuing an IPC.
+        let timed_out = cached_window_parent_with_flight(
+            &cache,
+            &flights,
+            77,
+            10,
+            scope,
+            ttl,
+            Some(Instant::now() + Duration::from_millis(20)),
+            Instant::now,
+            |_| panic!("coalesced waiter must not invoke query on timeout"),
+        );
+        assert_eq!(timed_out, Bounded::TimedOut);
+
+        // Wait deterministically until t2 holds the leader's FlightEntry (map + leader + cleanup + t2 = 4).
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while flights.flight_holders(&77) < 4 {
+            assert!(
+                Instant::now() < wait_deadline,
+                "follower did not join in-flight leader"
+            );
+            std::thread::yield_now();
+        }
+        cache.lock().unwrap().invalidate_all();
+
+        let fresh = cached_window_parent_with_flight(
+            &cache,
+            &flights,
+            77,
+            10,
+            scope,
+            ttl,
+            None,
+            Instant::now,
+            |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some(Some(12))
+            },
+        );
+        assert_eq!(fresh, Bounded::Ready(Some(Some(12))));
+
+        // Release stale leader; it returns its own result without overwriting the fresh cache entry.
+        let _ = release_tx.send(());
+        assert_eq!(t1.join().unwrap(), Bounded::Ready(Some(None)));
+        assert_eq!(t2.join().unwrap(), Bounded::Ready(Some(None)));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            cached_window_parent_with_flight(
+                &cache,
+                &flights,
+                77,
+                10,
+                scope,
+                ttl,
+                None,
+                Instant::now,
+                |_| panic!("fresh post-invalidation entry must remain cached"),
+            ),
+            Bounded::Ready(Some(Some(12)))
+        );
+
+        // Active display snapshot single-flight coalesces concurrent cold callers.
+        let dcache = Arc::new(Mutex::new(ActiveDisplayCache::new()));
+        let dflights = Arc::new(ActiveDisplayFlights::new());
+        let dcalls = Arc::new(AtomicUsize::new(0));
+        let (de_tx, de_rx) = mpsc::channel();
+        let (dr_tx, dr_rx) = mpsc::channel();
+        let dc1 = Arc::clone(&dcache);
+        let df1 = Arc::clone(&dflights);
+        let dn1 = Arc::clone(&dcalls);
+        let dt1 = std::thread::spawn(move || {
+            active_display_snapshot_with_flight(&dc1, &df1, ttl, None, Instant::now, || {
+                dn1.fetch_add(1, Ordering::SeqCst);
+                let _ = de_tx.send(());
+                let _ = dr_rx.recv();
+                Some((1, Vec::new()))
+            })
+        });
+        de_rx.recv().expect("display leader entered");
+        let dc2 = Arc::clone(&dcache);
+        let df2 = Arc::clone(&dflights);
+        let dn2 = Arc::clone(&dcalls);
+        let dt2 = std::thread::spawn(move || {
+            active_display_snapshot_with_flight(&dc2, &df2, ttl, None, Instant::now, || {
+                dn2.fetch_add(1, Ordering::SeqCst);
+                Some((2, Vec::new()))
+            })
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while dflights.flight_holders(&()) < 4 {
+            assert!(
+                Instant::now() < wait_deadline,
+                "display follower did not join in-flight leader"
+            );
+            std::thread::yield_now();
+        }
+        let _ = dr_tx.send(());
+        assert_eq!(dt1.join().unwrap(), Bounded::Ready(Some((1, Vec::new()))));
+        assert_eq!(dt2.join().unwrap(), Bounded::Ready(Some((1, Vec::new()))));
+        assert_eq!(dcalls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn verified_snapshot_prewarms_window_parent_cache_only_for_eligible_layer_zero() {
+        let info = described(0.0, 0.0, 800.0, 600.0);
+        let identity = WindowCaptureIdentity::new(
+            WindowCaptureMode::Snapshot,
+            info.pid,
+            0,
+            true,
+            screencapturekit::cg::CGRect::new(0.0, 0.0, 800.0, 600.0),
+            WindowDisplayBinding {
+                display_id: Some(1),
+                display_frame: None,
+                point_pixel_scale: 2,
+            },
+        );
+        let flag = AtomicBool::new(false);
+        let cache = Mutex::new(WindowParentCache::new());
+        let flights = WindowParentFlights::new();
+        let queries = Cell::new(0u32);
+        let scope = WindowParentScope::Observed {
+            observer_generation: 5,
+        };
+        let ttl = Duration::from_secs(300);
+
+        // Ineligible calls must not query.
+        let mut sheet = info.clone();
+        sheet.layer = 1;
+        let mut hidden = info.clone();
+        hidden.is_on_screen = false;
+        let mut transparent = info.clone();
+        transparent.alpha = 0.0;
+        let mut sheet_id = identity;
+        sheet_id.layer = 1;
+        for (id, verified, win, fg, budget) in [
+            (identity, false, Some(&info), false, true),
+            (identity, true, Some(&info), true, true),
+            (identity, true, Some(&info), false, false),
+            (identity, true, None, false, true),
+            (sheet_id, true, Some(&sheet), false, true),
+            (identity, true, Some(&hidden), false, true),
+            (identity, true, Some(&transparent), false, true),
+        ] {
+            record_verified_snapshot_with(&flag, id, verified, win, fg, budget, |_| {
+                panic!("ineligible snapshot must not warm window parent cache");
+            });
+        }
+        assert_eq!(queries.get(), 0);
+
+        // Eligible verified layer-0 background snapshot warms the cache once.
+        let warm = |win: &crate::windows::WindowDescription| {
+            let _ = cached_window_parent_with_flight(
+                &cache,
+                &flights,
+                win.window_id,
+                win.pid,
+                scope,
+                ttl,
+                None,
+                Instant::now,
+                |_| {
+                    queries.set(queries.get() + 1);
+                    Some(None)
+                },
+            );
+        };
+        record_verified_snapshot_with(&flag, identity, true, Some(&info), false, true, warm);
+        assert!(flag.load(Ordering::Acquire));
+        assert_eq!(queries.get(), 1);
+
+        // Subsequent parent lookup (and repeated verified snapshot) makes 0 extra queries.
+        record_verified_snapshot_with(&flag, identity, true, Some(&info), false, true, warm);
+        assert_eq!(
+            cached_window_parent_with_flight(
+                &cache,
+                &flights,
+                info.window_id,
+                info.pid,
+                scope,
+                ttl,
+                None,
+                Instant::now,
+                |_| panic!("pre-warmed parent entry must hit with zero queries"),
+            ),
+            Bounded::Ready(Some(None))
+        );
+        assert_eq!(queries.get(), 1);
+    }
+
+    #[test]
+    fn jittered_observer_ttl_bounds_and_display_callback_fast_path() {
+        use std::collections::HashSet;
+
+        let base = Duration::from_secs(300);
+        let lo = Duration::from_secs(255);
+        let hi = Duration::from_secs(345);
+        let mut distinct = HashSet::new();
+        for pid in 1000..1064 {
+            let ttl = jittered_observer_ttl_for_pid(base, pid);
+            assert!(ttl >= lo && ttl <= hi, "pid {pid} out of range: {ttl:?}");
+            assert_eq!(ttl, jittered_observer_ttl_for_pid(base, pid));
+            distinct.insert(ttl);
+        }
+        assert!(
+            distinct.len() >= 10,
+            "expected spread across consecutive PIDs, got {}",
+            distinct.len()
+        );
+
+        let registered = OnceLock::new();
+        let graphic_checks = Cell::new(0u32);
+        assert!(!ensure_display_reconfiguration_callback_with(
+            &registered,
+            || {
+                graphic_checks.set(graphic_checks.get() + 1);
+                false
+            },
+            || panic!("must not register without graphic access"),
+        ));
+        assert_eq!(graphic_checks.get(), 1);
+        assert!(ensure_display_reconfiguration_callback_with(
+            &registered,
+            || {
+                graphic_checks.set(graphic_checks.get() + 1);
+                true
+            },
+            || true,
+        ));
+        assert_eq!(graphic_checks.get(), 2);
+        // Once registered, `has_graphic_access` is never called again.
+        assert!(ensure_display_reconfiguration_callback_with(
+            &registered,
+            || panic!("must not query graphic access after callback is registered"),
+            || panic!("must not re-register"),
+        ));
     }
     #[test]
     fn shareable_content_cache_ttl_and_invalidation() {
