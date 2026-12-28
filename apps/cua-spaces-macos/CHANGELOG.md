@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.46.24](https://github.com/trycua/cua/compare/cua-spaces-v0.46.23...cua-spaces-v0.46.24) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-auth:** keep tokens and machine keys safe from hostile answers and races ([#10985](https://github.com/trycua/cua/issues/10985)) ([88d9fa2](https://github.com/trycua/cua/commit/88d9fa2e1b5b468b58e7478224184ba6bf42466b))
+* **cua-hotspot:** keep one connection from holding up or exhausting the peer ([#10981](https://github.com/trycua/cua/issues/10981)) ([fd85bfe](https://github.com/trycua/cua/commit/fd85bfe376ab9f6e66393785df569aa9f8f254dc))
+* **teleport:** keep session secrets private while they are captured and sent ([#10986](https://github.com/trycua/cua/issues/10986)) ([39124b7](https://github.com/trycua/cua/commit/39124b7f792fdeede7d92398eac6152795eb24cf))
+
 ## [0.46.23](https://github.com/trycua/cua/compare/cua-spaces-v0.46.22...cua-spaces-v0.46.23) (2026-12-28)
 
 
