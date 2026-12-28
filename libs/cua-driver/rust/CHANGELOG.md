@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.87.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.87.0...cua-driver-rs-v0.87.1) (2026-12-28)
+
+
+### Performance Improvements
+
+* **cua-driver:** replace Linux, Windows, and core polling with event-driven waits ([#10618](https://github.com/trycua/cua/issues/10618)) ([dbfbef2](https://github.com/trycua/cua/commit/dbfbef28a24c248b478630a97605de2a2225a7ec))
+* **cua-driver:** replace remaining blind sleeps with event-driven waits ([#10607](https://github.com/trycua/cua/issues/10607)) ([eec56bf](https://github.com/trycua/cua/commit/eec56bfdd1f2fab3be06c3c83efd629838c51620))
+
 ## [0.87.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.86.0...cua-driver-rs-v0.87.0) (2026-12-27)
 
 
