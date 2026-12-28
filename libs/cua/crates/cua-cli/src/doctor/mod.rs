@@ -465,7 +465,7 @@ pub async fn run(
         Format::Json => json_text + "\n",
         Format::Junit => report.to_junit(),
     };
-    let _ = out.write_all(text.as_bytes());
+    crate::util::line(out, text.strip_suffix('\n').unwrap_or(&text));
     Ok(report.exit_code())
 }
 
@@ -508,7 +508,7 @@ async fn machine_run(
         std::fs::write(path, report.to_json())
             .map_err(|e| CuaError::InvalidArgument(format!("{}: {e}", path.display())))?;
     }
-    let _ = out.write_all(text.as_bytes());
+    crate::util::line(out, text.strip_suffix('\n').unwrap_or(&text));
     Ok(report.exit_code())
 }
 
@@ -565,7 +565,7 @@ pub async fn dispatch(
             } else {
                 parity::markdown(&result)
             };
-            let _ = out.write_all(text.as_bytes());
+            crate::util::line(out, text.strip_suffix('\n').unwrap_or(&text));
             Ok(if pass { 0 } else { 1 })
         }
         None => run(cua, cmd.args, json, out).await,

@@ -147,12 +147,8 @@ pub fn memberships() -> Vec<Membership> {
 }
 
 fn save_memberships(all: &[Membership]) -> Result<(), CuaError> {
-    let path = index_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(crate::util::internal)?;
-    }
     cua_home::write_private(
-        &path,
+        &index_path(),
         &serde_json::to_vec_pretty(all).map_err(crate::util::internal)?,
     )
     .map_err(crate::util::internal)
@@ -321,11 +317,11 @@ pub async fn call(
 }
 
 fn say(out: &mut dyn Write, s: impl AsRef<str>) {
-    let _ = writeln!(out, "{}", s.as_ref());
+    crate::util::line(out, s);
 }
 
 fn refuse(f: ToolFailure) -> i32 {
-    eprintln!("{}", f.message);
+    crate::errln!("{}", f.message);
     f.exit_code()
 }
 
@@ -381,7 +377,7 @@ pub async fn join(
     out: &mut dyn Write,
 ) -> Result<i32, CuaError> {
     if !signed_in() {
-        eprintln!("Sign in to Cua first (cua auth login), then run cua join <code> again.");
+        crate::errln!("Sign in to Cua first (cua auth login), then run cua join <code> again.");
         return Ok(exit::NOT_SIGNED_IN);
     }
     let device = this_device();

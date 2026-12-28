@@ -109,11 +109,10 @@ impl Shim {
             .await
             .map_err(|e| e.to_string())?;
         let status = resp.status().as_u16();
-        let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-        if bytes.len() > MAX_REPLY {
-            return Err("reply too large".into());
-        }
-        Ok((status, bytes.to_vec()))
+        let bytes = crate::util::read_body(resp, MAX_REPLY)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((status, bytes))
     }
 
     async fn post(
@@ -139,11 +138,10 @@ impl Shim {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or_default().to_owned()))
             .collect();
-        let text = resp.text().await.map_err(|e| e.to_string())?;
-        if text.len() > MAX_REPLY {
-            return Err("reply too large".into());
-        }
-        Ok((status, text, hdrs))
+        let body = crate::util::read_body(resp, MAX_REPLY)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((status, String::from_utf8_lossy(&body).into_owned(), hdrs))
     }
 
     /// computer-server `POST /cmd`.
@@ -873,6 +871,45 @@ fn distinct_colors(img: &image::RgbImage) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A target that never stops sending is refused at the limit, not after
+    /// all of it was read.
+    #[tokio::test]
+    async fn an_endless_reply_is_refused() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = s.read(&mut [0u8; 4096]).await;
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+                    let some = vec![b'a'; 1 << 20];
+                    while s.write_all(&some).await.is_ok() {}
+                });
+            }
+        });
+        let shim = Shim {
+            target: Target::ComputerServer(url),
+            http: reqwest::Client::new(),
+            token: None,
+            mcp_session: Default::default(),
+        };
+        let limit = Duration::from_secs(30);
+        let get = tokio::time::timeout(limit, shim.get("/")).await;
+        assert!(
+            get.expect("stops reading")
+                .unwrap_err()
+                .contains("too large")
+        );
+        let post = tokio::time::timeout(limit, shim.post("/cmd", json!({}), &[])).await;
+        assert!(
+            post.expect("stops reading")
+                .unwrap_err()
+                .contains("too large")
+        );
+        server.abort();
+    }
 
     #[test]
     fn parses_targets() {
