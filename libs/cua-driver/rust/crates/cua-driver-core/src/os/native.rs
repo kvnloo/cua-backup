@@ -307,6 +307,9 @@ pub struct RawDesktop {
 pub enum DesktopDetail {
     /// The one display the OS calls main.
     Display,
+    /// Every monitor as one virtual-desktop image, with its top-left corner in
+    /// screen coordinates.
+    AllDisplays { origin: (i32, i32) },
     /// A frame over every output of a session, delivered in the units of
     /// `screen`.
     Session {

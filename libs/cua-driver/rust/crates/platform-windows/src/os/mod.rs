@@ -188,6 +188,9 @@ impl Os for Native {
     fn capture_display(&self, _cap: u32) -> Result<RawDesktop, Refusal> {
         Ok(screen::capture_display()?)
     }
+    fn capture_all_displays(&self, _cap: u32) -> Result<RawDesktop, Refusal> {
+        Ok(screen::capture_all_displays()?)
+    }
     fn display(&self) -> Result<Display, Refusal> {
         Ok(screen::display())
     }

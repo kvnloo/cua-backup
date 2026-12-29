@@ -321,6 +321,12 @@ pub struct DesktopStateOutput {
     pub screen_height: u64,
     #[schemars(schema_with = "number_schema")]
     pub scale_factor: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "integer_schema")]
+    pub desktop_origin_x: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "integer_schema")]
+    pub desktop_origin_y: Option<i64>,
     #[schemars(schema_with = "screenshot_mime_schema")]
     pub screenshot_mime_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -408,6 +414,10 @@ impl ToolOutput for DesktopStateOutput {
     fn validate(&self) -> Result<(), String> {
         if !["image/png", "image/jpeg"].contains(&self.screenshot_mime_type.as_str()) {
             return Err("screenshot_mime_type must be image/png or image/jpeg".into());
+        }
+        let all = self.display == "all";
+        if self.desktop_origin_x.is_some() != all || self.desktop_origin_y.is_some() != all {
+            return Err("desktop_origin_x and desktop_origin_y belong to display \"all\"".into());
         }
         match &self.agent_overlay_capture {
             Some(report) => report.validate(),
@@ -900,6 +910,63 @@ mod tests {
             DesktopStateOutput::output_schema()["properties"]["screenshot_mime_type"]["enum"],
             json!(["image/png", "image/jpeg"])
         );
+    }
+
+    #[test]
+    fn an_all_display_capture_pins_its_origin_keys() {
+        let output = DesktopStateOutput {
+            platform: Platform::Windows,
+            display: "all".into(),
+            screenshot_width: 3080,
+            screenshot_height: 1280,
+            screen_width: 6160,
+            screen_height: 2560,
+            scale_factor: 1.25,
+            desktop_origin_x: Some(-1280),
+            desktop_origin_y: Some(-169),
+            screenshot_mime_type: "image/png".into(),
+            screenshot_file_path: None,
+            agent_overlay_capture: None,
+            extensions: BTreeMap::new(),
+        };
+        output.validate().unwrap();
+        let wire = json!({
+            "platform": "windows",
+            "display": "all",
+            "screenshot_width": 3080,
+            "screenshot_height": 1280,
+            "screen_width": 6160,
+            "screen_height": 2560,
+            "scale_factor": 1.25,
+            "desktop_origin_x": -1280,
+            "desktop_origin_y": -169,
+            "screenshot_mime_type": "image/png",
+        });
+        assert_eq!(serde_json::to_value(&output).unwrap(), wire);
+
+        let mut misspelled_wire = wire.clone();
+        misspelled_wire
+            .as_object_mut()
+            .unwrap()
+            .remove("desktop_origin_x");
+        misspelled_wire["desktop_orgin_x"] = json!(-1280);
+        let misspelled: DesktopStateOutput = serde_json::from_value(misspelled_wire).unwrap();
+        assert_eq!(misspelled.desktop_origin_x, None);
+        assert_eq!(
+            misspelled.extensions.get("desktop_orgin_x"),
+            Some(&json!(-1280))
+        );
+        assert!(misspelled.validate().is_err());
+
+        for (key, value) in [
+            ("desktop_origin_x", Value::Null),
+            ("display", json!("primary")),
+        ] {
+            let mut bad = wire.clone();
+            bad[key] = value;
+            let parsed: DesktopStateOutput = serde_json::from_value(bad).unwrap();
+            assert!(parsed.validate().is_err(), "{key}");
+        }
     }
 
     #[test]

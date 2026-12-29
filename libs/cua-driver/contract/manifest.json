@@ -73,6 +73,10 @@
             "description": "Exact window (kind \"window\", with pid and window_id) or desktop (kind \"desktop\", with display_id). \"primary\" is the portable desktop target.",
             "properties": {
               "display_id": {
+                "enum": [
+                  "primary",
+                  "all"
+                ],
                 "type": "string"
               },
               "kind": {
@@ -524,6 +528,10 @@
             "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
             "properties": {
               "display_id": {
+                "enum": [
+                  "primary",
+                  "all"
+                ],
                 "type": "string"
               },
               "kind": {
@@ -917,6 +925,14 @@
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "display": {
+            "description": "Which display surface to capture: `\"primary\"` (default) or `\"all\"`\n(every monitor as one virtual-desktop image; Windows only).",
+            "enum": [
+              "primary",
+              "all"
+            ],
+            "type": "string"
+          },
           "display_only": {
             "description": "Return pixels for display only: no `capture_id`, and the frame that\ndesktop-scope x/y refer to stays the previous capture's.",
             "type": "boolean"
@@ -1004,6 +1020,12 @@
                   "object",
                   "null"
                 ]
+              },
+              "desktop_origin_x": {
+                "type": "integer"
+              },
+              "desktop_origin_y": {
+                "type": "integer"
               },
               "display": {
                 "type": "string"
@@ -1824,6 +1846,10 @@
             "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
             "properties": {
               "display_id": {
+                "enum": [
+                  "primary",
+                  "all"
+                ],
                 "type": "string"
               },
               "kind": {
@@ -3253,6 +3279,10 @@
             "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
             "properties": {
               "display_id": {
+                "enum": [
+                  "primary",
+                  "all"
+                ],
                 "type": "string"
               },
               "kind": {
@@ -3541,6 +3571,10 @@
             "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
             "properties": {
               "display_id": {
+                "enum": [
+                  "primary",
+                  "all"
+                ],
                 "type": "string"
               },
               "kind": {
@@ -4231,6 +4265,10 @@
             "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
             "properties": {
               "display_id": {
+                "enum": [
+                  "primary",
+                  "all"
+                ],
                 "type": "string"
               },
               "kind": {

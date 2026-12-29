@@ -173,7 +173,7 @@ impl JsonSchema for ActionTarget {
                 "kind": {"type": "string", "enum": ["window", "desktop"]},
                 "pid": {"type": "integer", "minimum": 0},
                 "window_id": {"type": "integer", "minimum": 0},
-                "display_id": {"type": "string"}
+                "display_id": {"type": "string", "enum": ["primary", "all"]}
             }
         })
     }
@@ -394,6 +394,12 @@ pub struct GetDesktopStateInput {
     #[schemars(schema_with = "boolean_schema")]
     #[uniffi(default = None)]
     pub display_only: Option<bool>,
+    /// Which display surface to capture: `"primary"` (default) or `"all"`
+    /// (every monitor as one virtual-desktop image; Windows only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "desktop_display_schema")]
+    #[uniffi(default = None)]
+    pub display: Option<String>,
 }
 
 fn boolean_schema(_: &mut SchemaGenerator) -> Schema {
@@ -402,6 +408,10 @@ fn boolean_schema(_: &mut SchemaGenerator) -> Schema {
 
 fn screenshot_format_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({ "type": "string", "enum": ["png", "jpeg"] })
+}
+
+fn desktop_display_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({ "type": "string", "enum": ["primary", "all"] })
 }
 
 fn screenshot_quality_schema(_: &mut SchemaGenerator) -> Schema {
@@ -428,9 +438,13 @@ impl ToolInput for GetDesktopStateInput {
                 || self.max_image_dimension.is_some()
                 || self.screenshot_format.is_some()
                 || self.screenshot_quality.is_some()
-                || self.display_only.is_some())
+                || self.display_only.is_some()
+                || self.display.is_some())
         {
             return Err("metadata_only cannot be combined with screenshot options".into());
+        }
+        if !matches!(self.display.as_deref(), None | Some("primary" | "all")) {
+            return Err("display must be \"primary\" or \"all\"".into());
         }
         Ok(())
     }
@@ -659,8 +673,8 @@ impl ToolInput for ClickInput {
             _ => {}
         }
         if let ActionTarget::Desktop { display_id } = &self.target {
-            if display_id != "primary" {
-                return Err("portable desktop target must be primary".into());
+            if !matches!(display_id.as_str(), "primary" | "all") {
+                return Err("desktop target must be primary or all".into());
             }
             if self.delivery_mode != InputDeliveryMode::Foreground {
                 return Err(Self::DESKTOP_BACKGROUND_MESSAGE.into());
@@ -1109,6 +1123,10 @@ mod tests {
         assert_eq!(
             target["properties"]["kind"]["enum"],
             json!(["window", "desktop"])
+        );
+        assert_eq!(
+            target["properties"]["display_id"]["enum"],
+            json!(["primary", "all"])
         );
     }
 }

@@ -26,18 +26,29 @@ pub(crate) fn desktop_image(observation: DesktopObservation) -> ToolResult {
     let (w, h) = image.size;
     let (sw, sh) = image.screen;
     let frame_scale = image.region.map_or(f64::from(sw), |r| r.width) / f64::from(w.max(1));
-    let mut data = json!({
-        "platform": platform,
-        "display": "primary",
-        "screenshot_width": w,
-        "screenshot_height": h,
-        "screen_width": sw,
-        "screen_height": sh,
-        "scale_factor": image.scale,
-        "frame_scale": frame_scale,
-        "screenshot_mime_type": image.encoding.mime_type(),
-        "agent_overlay_capture": image.overlay,
-    });
+    let (display, desktop_origin_x, desktop_origin_y) = match &image.detail {
+        DesktopDetail::AllDisplays { origin: (x, y) } => {
+            ("all", Some(i64::from(*x)), Some(i64::from(*y)))
+        }
+        DesktopDetail::Display | DesktopDetail::Session { .. } => ("primary", None, None),
+    };
+    let typed = cua_driver_contract::DesktopStateOutput {
+        platform,
+        display: display.to_owned(),
+        screenshot_width: u64::from(w),
+        screenshot_height: u64::from(h),
+        screen_width: u64::from(sw),
+        screen_height: u64::from(sh),
+        scale_factor: image.scale,
+        desktop_origin_x,
+        desktop_origin_y,
+        screenshot_mime_type: image.encoding.mime_type().to_owned(),
+        screenshot_file_path: file.clone(),
+        agent_overlay_capture: Some(image.overlay.clone()),
+        extensions: std::collections::BTreeMap::new(),
+    };
+    let mut data = serde_json::to_value(typed).expect("DesktopStateOutput serializes");
+    data["frame_scale"] = json!(frame_scale);
     if let Some(region) = image.region {
         data["screenshot_region"] = json!(region);
         if !observation_only {
@@ -54,7 +65,6 @@ pub(crate) fn desktop_image(observation: DesktopObservation) -> ToolResult {
     }
     let mut summary = format!("Desktop screenshot {w}x{h}");
     if let Some(path) = &file {
-        data["screenshot_file_path"] = json!(path);
         summary.push_str(&format!(" written to {path}"));
     }
     summary.push_str(&format!(" (screen {sw}x{sh}"));

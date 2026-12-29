@@ -983,6 +983,10 @@ impl Operation {
                 "max_image_dimension": schema::desktop_max_image_dimension_schema(),
                 "screenshot_format": screenshot_format_schema(),
                 "screenshot_quality": screenshot_quality_schema(),
+                "display": {"type": "string", "enum": ["primary", "all"], "description": "Default primary. \"all\" \
+                    (Windows only) captures every monitor as one image and returns its top-left corner as \
+                    desktop_origin_x/y. x/y read off it map to the right monitor when the action's target is \
+                    {kind:\"desktop\",display_id:\"all\"}."},
                 "display_only": {"type": "boolean", "description": "Default false. Returns pixels for display \
                     without registering an action capture or changing the frame of desktop-scope x/y. The image \
                     cannot ground input actions."},

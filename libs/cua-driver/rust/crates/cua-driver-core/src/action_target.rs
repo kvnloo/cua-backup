@@ -86,10 +86,15 @@ pub fn normalize_action_target(tool_name: &str, args: &mut Value) -> Result<(), 
                     "desktop target accepts only kind and display_id",
                 ));
             }
-            if display_id != "primary" {
-                return Err(invalid_target(
-                    "this release supports only display_id='primary'",
-                ));
+            if !matches!(display_id, "primary" | "all") {
+                return Err(invalid_target("display_id must be 'primary' or 'all'"));
+            }
+            if display_id == "all" && !all_monitors_desktop_target_supported() {
+                return Err(crate::os::Refusal::new(
+                    crate::os::RefusalCode::InvalidArguments,
+                    format!("{tool_name}: display_id \"all\" is not supported on this platform"),
+                )
+                .into());
             }
             object.insert("scope".into(), Value::String("desktop".into()));
         }
@@ -123,6 +128,11 @@ fn normalize_desktop_frame_for_window(
 /// Which backends translate desktop-frame pixels for a window target.
 pub fn desktop_frame_for_window_supported() -> bool {
     cfg!(target_os = "linux")
+}
+
+/// Which backends support an all-monitor virtual-desktop target (`display_id: "all"`).
+pub fn all_monitors_desktop_target_supported() -> bool {
+    cfg!(target_os = "windows")
 }
 
 /// Reject the delivery combination that cannot preserve background posture.
@@ -190,6 +200,21 @@ mod tests {
         normalize_action_target("click", &mut desktop).unwrap();
         assert_eq!(desktop["scope"], "desktop");
         assert!(desktop.get("pid").is_none());
+
+        let mut all = json!({
+            "x": 1,
+            "y": 2,
+            "target": {"kind": "desktop", "display_id": "all"}
+        });
+        let result = normalize_action_target("click", &mut all);
+        if all_monitors_desktop_target_supported() {
+            result.unwrap();
+            assert_eq!(all["scope"], "desktop");
+            assert!(all.get("target").is_none());
+        } else {
+            let refused = result.unwrap_err().structured_content.unwrap();
+            assert_eq!(refused["code"], "invalid_arguments");
+        }
     }
 
     #[test]

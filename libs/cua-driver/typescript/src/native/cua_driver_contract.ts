@@ -1944,7 +1944,12 @@ export type GetDesktopStateInput = {
      * Return pixels for display only: no `capture_id`, and the frame that
      * desktop-scope x/y refer to stays the previous capture's.
      */
-    displayOnly?: boolean
+    displayOnly?: boolean,
+    /**
+     * Which display surface to capture: `"primary"` (default) or `"all"`
+     * (every monitor as one virtual-desktop image; Windows only).
+     */
+    display?: string
 }
 
 /**
@@ -1956,7 +1961,8 @@ export const GetDesktopStateInput = (() => {
         metadataOnly: undefined,
         screenshotFormat: undefined,
         screenshotQuality: undefined,
-        displayOnly: undefined
+        displayOnly: undefined,
+        display: undefined
     });
     const create = (() => {
         return uniffiCreateRecord<GetDesktopStateInput, ReturnType<typeof defaults>>(defaults);
@@ -1979,7 +1985,8 @@ const FfiConverterTypeGetDesktopStateInput = (() => {
                 metadataOnly: FfiConverterOptionalTypeDesktopMetadata.read(from),
                 screenshotFormat: FfiConverterOptionalString.read(from),
                 screenshotQuality: FfiConverterOptionalUInt32.read(from),
-                displayOnly: FfiConverterOptionalBoolean.read(from)
+                displayOnly: FfiConverterOptionalBoolean.read(from),
+                display: FfiConverterOptionalString.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
@@ -1990,6 +1997,7 @@ const FfiConverterTypeGetDesktopStateInput = (() => {
             FfiConverterOptionalString.write(value.screenshotFormat, into);
             FfiConverterOptionalUInt32.write(value.screenshotQuality, into);
             FfiConverterOptionalBoolean.write(value.displayOnly, into);
+            FfiConverterOptionalString.write(value.display, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterOptionalString.allocationSize(value.session) +
@@ -1998,7 +2006,8 @@ const FfiConverterTypeGetDesktopStateInput = (() => {
              FfiConverterOptionalTypeDesktopMetadata.allocationSize(value.metadataOnly) +
              FfiConverterOptionalString.allocationSize(value.screenshotFormat) +
              FfiConverterOptionalUInt32.allocationSize(value.screenshotQuality) +
-             FfiConverterOptionalBoolean.allocationSize(value.displayOnly);
+             FfiConverterOptionalBoolean.allocationSize(value.displayOnly) +
+             FfiConverterOptionalString.allocationSize(value.display);
 
         }
     };

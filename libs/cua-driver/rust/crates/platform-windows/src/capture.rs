@@ -1378,6 +1378,10 @@ pub(crate) fn screenshot_display_image() -> Result<CapturedImage> {
 /// real pointer. Always GDI: opening a duplication for each frame would not
 /// keep up.
 pub(crate) fn screenshot_virtual_desktop() -> Result<CapturedImage> {
+    virtual_desktop(SRCCOPY | CAPTUREBLT, true).map(|(image, _)| image)
+}
+
+fn virtual_desktop(operation: ROP_CODE, pointer: bool) -> Result<(CapturedImage, (i32, i32))> {
     // The recorder calls this from a thread of its own.
     crate::dpi::use_per_monitor_v2_for_current_thread().map_err(anyhow::Error::msg)?;
     unsafe {
@@ -1391,8 +1395,8 @@ pub(crate) fn screenshot_virtual_desktop() -> Result<CapturedImage> {
         if w <= 0 || h <= 0 {
             bail!("Could not get virtual desktop metrics");
         }
-        let pixels = blit_screen((x, y, w, h), SRCCOPY | CAPTUREBLT, true)?;
-        bgra_to_captured(pixels, w as u32, h as u32)
+        let pixels = blit_screen((x, y, w, h), operation, pointer)?;
+        Ok((bgra_to_captured(pixels, w as u32, h as u32)?, (x, y)))
     }
 }
 
@@ -1474,6 +1478,18 @@ pub(crate) fn screenshot_display_image_excluding_overlay() -> Result<(
     use cursor_overlay::capture_exclusion::{capture_excluding_overlays, ResidualCheck};
     capture_excluding_overlays(&crate::overlay::CaptureExcluder, |_| {
         Ok((screenshot_display_image()?, ResidualCheck::Clean))
+    })
+}
+
+/// Capture every monitor as one virtual-desktop image, with the Driver's own
+/// cursor overlay kept out of the pixels, and return its top-left screen origin.
+pub(crate) fn screenshot_all_displays_excluding_overlay() -> Result<(
+    (CapturedImage, (i32, i32)),
+    cursor_overlay::capture_exclusion::AgentOverlayCapture,
+)> {
+    use cursor_overlay::capture_exclusion::{capture_excluding_overlays, ResidualCheck};
+    capture_excluding_overlays(&crate::overlay::CaptureExcluder, |_| {
+        Ok((virtual_desktop(SRCCOPY, false)?, ResidualCheck::Clean))
     })
 }
 

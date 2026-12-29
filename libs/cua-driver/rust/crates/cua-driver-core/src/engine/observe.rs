@@ -105,13 +105,15 @@ impl DesktopImage {
             let full = capture.image.dimensions()?;
             let density = match &detail {
                 DesktopDetail::Session { .. } => capture.image.density(native)?,
-                DesktopDetail::Display => 1.,
+                DesktopDetail::Display | DesktopDetail::AllDisplays { .. } => 1.,
             };
             let (image, region) = crop.apply(capture.image, native)?;
             (image, full, density, Some(region))
         } else {
             let (image, original, density) = match &detail {
-                DesktopDetail::Display => (capture.image, capture.native, 1.0),
+                DesktopDetail::Display | DesktopDetail::AllDisplays { .. } => {
+                    (capture.image, capture.native, 1.0)
+                }
                 DesktopDetail::Session { .. } => {
                     let (image, density) = capture.image.fit(screen)?;
                     (image, screen, density)
@@ -142,9 +144,15 @@ fn capture_desktop<B: Os>(
     cap: Option<u32>,
     encoding: ScreenshotEncoding,
     crop: Option<crate::region::Crop>,
+    all_displays: bool,
 ) -> Result<DesktopImage, Refusal> {
     let cap = cap.unwrap_or_else(|| os.image_limits(session).desktop);
-    let raw = os.capture_display(if crop.is_some() { 0 } else { cap })?;
+    let capture_cap = if crop.is_some() { 0 } else { cap };
+    let raw = if all_displays {
+        os.capture_all_displays(capture_cap)?
+    } else {
+        os.capture_display(capture_cap)?
+    };
     DesktopImage::encode(
         raw,
         cap,
@@ -194,6 +202,7 @@ pub(crate) async fn desktop<B: Os>(os: &B, read: DesktopRead) -> Result<Outcome,
         None => {}
     }
     let file = input.screenshot_out_file.map(output_path);
+    let all_displays = input.display.as_deref() == Some("all");
     let os = os.clone();
     spawn_blocking(move || {
         let image = capture_desktop(
@@ -202,6 +211,7 @@ pub(crate) async fn desktop<B: Os>(os: &B, read: DesktopRead) -> Result<Outcome,
             input.max_image_dimension,
             encoding,
             crop,
+            all_displays,
         )?;
         let region = image.region;
         os.admit_capture().map_err(Refusal::from)?;
@@ -212,6 +222,9 @@ pub(crate) async fn desktop<B: Os>(os: &B, read: DesktopRead) -> Result<Outcome,
             file,
             observation_only,
             |png, encoded, native| {
+                if all_displays {
+                    return Ok(None);
+                }
                 let target = CaptureTarget::PrimaryDesktop;
                 register(&os, call.session(), target, png, encoded, native, region)
             },

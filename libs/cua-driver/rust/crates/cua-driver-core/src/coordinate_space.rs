@@ -58,6 +58,7 @@ pub struct CoordinateSpace {
 pub(crate) struct Frame {
     pub size: (f64, f64),
     pub native: (u32, u32),
+    pub origin: (f64, f64),
     pub region: Option<Region>,
 }
 impl Frame {
@@ -82,12 +83,24 @@ impl Frame {
             Some((delivered, native as u32))
         };
         let ((width, w), (height, h)) = (side("width")?, side("height")?);
+        let origin = if desktop {
+            let axis = |key: &str| {
+                data.get(key)
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0)
+            };
+            (axis("desktop_origin_x"), axis("desktop_origin_y"))
+        } else {
+            (0.0, 0.0)
+        };
         let region = data
             .get("screenshot_region")
             .and_then(|r| serde_json::from_value(r.clone()).ok());
         Some(Self {
             size: (width, height),
             native: (w, h),
+            origin,
             region,
         })
     }
@@ -286,6 +299,7 @@ pub(crate) fn named_frame(
     Some(Frame {
         size,
         native: image.native_size(),
+        origin: (0.0, 0.0),
         region: Some(Region::projected(
             transform.apply(0., 0.),
             transform.apply(size.0, size.1),
@@ -301,7 +315,10 @@ fn map_args(
 ) -> Result<(), ToolResult> {
     let (width, height) = source.map_or(frame.size, |s| (s.width, s.height));
     let dest = if native {
-        frame.region.unwrap_or_else(|| Region::full(frame.native))
+        let mut region = frame.region.unwrap_or_else(|| Region::full(frame.native));
+        region.x += frame.origin.0;
+        region.y += frame.origin.1;
+        region
     } else {
         Region {
             x: 0.,
@@ -580,5 +597,74 @@ mod tests {
             json!([[100.0, 60.0], [200.0, 180.0], [400.0, 300.0]])
         );
         assert!(drag.get("coordinate_space").is_none());
+    }
+
+    #[test]
+    fn an_all_monitor_capture_shifts_pixels_by_its_origin() {
+        let frames = Frames::default();
+        let captures = CaptureService::default();
+        frames.remember(
+            "get_desktop_state",
+            &json!({"display": "all"}),
+            Some(&json!({
+                "platform": "windows",
+                "display": "all",
+                "screenshot_width": 3080,
+                "screenshot_height": 1280,
+                "screenshot_original_width": 6160,
+                "screenshot_original_height": 2560,
+                "desktop_origin_x": -1280,
+                "desktop_origin_y": -169,
+            })),
+        );
+        let mut click = json!({"scope": "desktop", "x": 100, "y": 200});
+        let mut call = Call::parse(&click);
+        frames
+            .map("click", &mut click, "test", &captures, &mut call)
+            .unwrap();
+        assert_eq!(call.pixels, Pixels::Native);
+        assert_eq!(
+            (click["x"].as_f64(), click["y"].as_f64()),
+            (Some(-1080.0), Some(231.0))
+        );
+
+        // Uncapped all-monitor capture still shifts negative-origin pixels.
+        frames.remember(
+            "get_desktop_state",
+            &json!({"display": "all"}),
+            Some(&json!({
+                "platform": "windows",
+                "display": "all",
+                "screenshot_width": 6160,
+                "screenshot_height": 2560,
+                "desktop_origin_x": -1280,
+                "desktop_origin_y": -169,
+            })),
+        );
+        let mut click = json!({"scope": "desktop", "x": 5000, "y": 2400});
+        let mut call = Call::parse(&click);
+        frames
+            .map("click", &mut click, "test", &captures, &mut call)
+            .unwrap();
+        assert_eq!(
+            (click["x"].as_f64(), click["y"].as_f64()),
+            (Some(3720.0), Some(2231.0))
+        );
+
+        // A later primary capture resets the recorded origin to (0, 0).
+        frames.remember(
+            "get_desktop_state",
+            &json!({}),
+            Some(&json!({"platform": "windows", "screenshot_width": 3440, "screenshot_height": 1440})),
+        );
+        let mut click = json!({"scope": "desktop", "x": 100, "y": 200});
+        let mut call = Call::parse(&click);
+        frames
+            .map("click", &mut click, "test", &captures, &mut call)
+            .unwrap();
+        assert_eq!(
+            (click["x"].as_f64(), click["y"].as_f64()),
+            (Some(100.0), Some(200.0))
+        );
     }
 }

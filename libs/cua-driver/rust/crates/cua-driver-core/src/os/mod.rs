@@ -153,6 +153,13 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     /// Capture the primary display. `cap` lets the OS scale the image down as
     /// it takes it.
     fn capture_display(&self, cap: u32) -> Result<RawDesktop, Refusal>;
+    /// Capture every display as one virtual-desktop image.
+    fn capture_all_displays(&self, _cap: u32) -> Result<RawDesktop, Refusal> {
+        Err(Refusal::new(
+            RefusalCode::InvalidArguments,
+            "get_desktop_state: display \"all\" is not supported on this platform",
+        ))
+    }
     fn display(&self) -> Result<Display, Refusal>;
     /// `None` when nothing in the session says where the pointer is.
     fn pointer(&self) -> Result<Option<Pointer>, Refusal>;

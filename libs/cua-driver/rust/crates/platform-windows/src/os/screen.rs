@@ -58,3 +58,15 @@ pub(crate) fn capture_display() -> anyhow::Result<RawDesktop> {
         detail: DesktopDetail::Display,
     })
 }
+
+pub(crate) fn capture_all_displays() -> anyhow::Result<RawDesktop> {
+    let ((image, origin), overlay) = crate::capture::screenshot_all_displays_excluding_overlay()?;
+    let native = image.dimensions()?;
+    Ok(RawDesktop {
+        capture: RawCapture { native, image },
+        screen: native,
+        scale: Some(scale()),
+        overlay,
+        detail: DesktopDetail::AllDisplays { origin },
+    })
+}
