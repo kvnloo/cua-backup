@@ -1,5 +1,89 @@
 # Changelog
 
+## [0.12.0](https://github.com/trycua/cua/compare/sandbox-v0.11.18...sandbox-v0.12.0) (2026-12-29)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** Use browser CDP for pages, click and press_key for gestures, get_desktop_state for display and pointer metadata, and set_agent_cursor for live cursor updates. Migrate Spaces, generated SDK bindings, CLI documentation, and test clients together.
+* **cua-driver:** remove deprecated tools, Computer History, and obsolete options ([#9903](https://github.com/trycua/cua/issues/9903))
+
+### Features
+
+* **cua-driver:** remove deprecated tools, Computer History, and obsolete options ([#9903](https://github.com/trycua/cua/issues/9903)) ([cac33bb](https://github.com/trycua/cua/commit/cac33bb5539dcc09d25b077e517ff92372b89ab2))
+* **cua-driver:** retire the page stack and consolidate desktop tools ([#10280](https://github.com/trycua/cua/issues/10280)) ([d283957](https://github.com/trycua/cua/commit/d2839575820c9eb8339412f42b1a704d81ee2919))
+
+
+### Bug Fixes
+
+* **cua-e2b, cua-sandbox, cua-sandbox-apps:** keep env, metadata and input state right when steps fail or overlap ([#11199](https://github.com/trycua/cua/issues/11199)) ([276d1ac](https://github.com/trycua/cua/commit/276d1acf72213d7a86293815251ac525c62c3c19))
+* **cua-sandbox, cua-core:** leave no sandbox, port, connection or VM behind after a failure ([#11173](https://github.com/trycua/cua/issues/11173)) ([a24dcef](https://github.com/trycua/cua/commit/a24dcef258e3955a39592b945cbd9f815112affb))
+* **cua-sandbox:** accept cua-driver 0.60 ([#8601](https://github.com/trycua/cua/issues/8601)) ([6e4dfc0](https://github.com/trycua/cua/commit/6e4dfc0a7089eade7fe92eec8e2f495b5825c960))
+* **cua-sandbox:** accept cua-driver 0.61 ([#8617](https://github.com/trycua/cua/issues/8617)) ([d475fb1](https://github.com/trycua/cua/commit/d475fb11673750f5a85d5dc5aaa4e089525fdc6d))
+* **cua-sandbox:** accept cua-driver 0.62 ([#8679](https://github.com/trycua/cua/issues/8679)) ([6feb735](https://github.com/trycua/cua/commit/6feb735385f8d9ef5e347129ce9f2d0256caedce))
+* **cua-sandbox:** accept cua-driver 0.63 ([#8734](https://github.com/trycua/cua/issues/8734)) ([b333980](https://github.com/trycua/cua/commit/b333980b64003fd81d3a19e3606eb4abbdf3d17c))
+* **cua-sandbox:** accept cua-driver 0.64 ([#8761](https://github.com/trycua/cua/issues/8761)) ([0df567e](https://github.com/trycua/cua/commit/0df567ee4abdcac8b979d80cd92b436b5885d9f9))
+* **cua-sandbox:** accept cua-driver 0.65 ([#8823](https://github.com/trycua/cua/issues/8823)) ([a46bee8](https://github.com/trycua/cua/commit/a46bee83a1cbfdd0cfbe8cdaa487fc9e826ee3e1))
+* **cua-sandbox:** accept cua-driver 0.66 ([#8835](https://github.com/trycua/cua/issues/8835)) ([c8bbac2](https://github.com/trycua/cua/commit/c8bbac2ede7bc01f29c4833b5e69fea2c79fdb0c))
+* **cua-sandbox:** accept cua-driver 0.67 ([#8841](https://github.com/trycua/cua/issues/8841)) ([1b14778](https://github.com/trycua/cua/commit/1b14778d3a2dcb94f40294ae6c6f947b4c6187e1))
+* **cua-sandbox:** accept cua-driver 0.68 ([#8847](https://github.com/trycua/cua/issues/8847)) ([d448582](https://github.com/trycua/cua/commit/d4485821966149ce0caadcd59fd3b1a161094557))
+* **cua-sandbox:** accept cua-driver 0.69 ([#8868](https://github.com/trycua/cua/issues/8868)) ([55543f3](https://github.com/trycua/cua/commit/55543f3b670f19debfb9b78aa123c62bbd93e43e))
+* **cua-sandbox:** accept cua-driver 0.70 ([#8939](https://github.com/trycua/cua/issues/8939)) ([b549615](https://github.com/trycua/cua/commit/b549615f70c13b501227d6befef3ed0e577a7dd9))
+* **cua-sandbox:** accept cua-driver 0.71 ([#9042](https://github.com/trycua/cua/issues/9042)) ([d672da5](https://github.com/trycua/cua/commit/d672da5b549843c54102325c162ec9d599566fd3))
+* **cua-sandbox:** accept cua-driver 0.72 ([#9068](https://github.com/trycua/cua/issues/9068)) ([fcd8999](https://github.com/trycua/cua/commit/fcd899933de7ab679bd39ac312ec99feff937b16))
+* **cua-sandbox:** accept cua-driver 0.73 ([#9114](https://github.com/trycua/cua/issues/9114)) ([57f6d8b](https://github.com/trycua/cua/commit/57f6d8b56a92043a2f2c4721692e6d68ad9f12d8))
+* **cua-sandbox:** accept cua-driver 0.74 ([#9295](https://github.com/trycua/cua/issues/9295)) ([3c3bae5](https://github.com/trycua/cua/commit/3c3bae5dfe3314f2dbf19ae8adfb63f538248718))
+* **cua-sandbox:** accept cua-driver 0.75 ([#9402](https://github.com/trycua/cua/issues/9402)) ([8a75ec4](https://github.com/trycua/cua/commit/8a75ec446350adf620b0f8300476a89bf287d01c))
+* **cua-sandbox:** accept cua-driver 0.76 ([#9454](https://github.com/trycua/cua/issues/9454)) ([db39108](https://github.com/trycua/cua/commit/db39108e5e50b6c572d9ce1b34c96d66079391f1))
+* **cua-sandbox:** accept cua-driver 0.77 ([#9749](https://github.com/trycua/cua/issues/9749)) ([0e217ee](https://github.com/trycua/cua/commit/0e217ee0da1d94b3e3a1c0bf41c395cf6c101929))
+* **cua-sandbox:** accept cua-driver 0.78 ([#9809](https://github.com/trycua/cua/issues/9809)) ([9d455b1](https://github.com/trycua/cua/commit/9d455b16e6484ed3e9b936db908a7615a004789a))
+* **cua-sandbox:** accept cua-driver 0.79 ([#9835](https://github.com/trycua/cua/issues/9835)) ([b32f32d](https://github.com/trycua/cua/commit/b32f32d618b7e617e868b4c175b56a20f8249430))
+* **cua-sandbox:** accept cua-driver 0.80 ([#9860](https://github.com/trycua/cua/issues/9860)) ([2bd06ac](https://github.com/trycua/cua/commit/2bd06ac263b25f83e1973ea874a326a4f8295613))
+* **cua-sandbox:** accept cua-driver 0.81 ([#9878](https://github.com/trycua/cua/issues/9878)) ([d532ee3](https://github.com/trycua/cua/commit/d532ee38d782f100f77bcf49726dd8a2a007e5f0))
+* **cua-sandbox:** accept cua-driver 0.82 ([#9891](https://github.com/trycua/cua/issues/9891)) ([dfd6490](https://github.com/trycua/cua/commit/dfd64909d38ec2984e4883858842b21dcfc777a2))
+* **cua-sandbox:** accept cua-driver 0.83 ([#9941](https://github.com/trycua/cua/issues/9941)) ([7ca559e](https://github.com/trycua/cua/commit/7ca559e17d2962ede709a20dc7d77a0d62e78be9))
+* **cua-sandbox:** accept cua-driver 0.84 ([#9985](https://github.com/trycua/cua/issues/9985)) ([db1545f](https://github.com/trycua/cua/commit/db1545f31c7345f5a89242a43f379058b6a22781))
+* **cua-sandbox:** accept cua-driver 0.85 ([#10108](https://github.com/trycua/cua/issues/10108)) ([ab2b0dc](https://github.com/trycua/cua/commit/ab2b0dc38305686097e67666e617d26c94c569a7))
+* **cua-sandbox:** accept cua-driver 0.86 ([#10282](https://github.com/trycua/cua/issues/10282)) ([5f2d68e](https://github.com/trycua/cua/commit/5f2d68e6e5e39a0d887f0b550f20c2d9dc7fd01c))
+* **cua-sandbox:** accept cua-driver 0.87 ([#10568](https://github.com/trycua/cua/issues/10568)) ([0209b7a](https://github.com/trycua/cua/commit/0209b7af8bb8c1fa4f62a39f3369496a82b5fdd3))
+* **cua-sandbox:** accept cua-driver 0.88 ([#11067](https://github.com/trycua/cua/issues/11067)) ([62cac05](https://github.com/trycua/cua/commit/62cac05b1a9088d02f3f1c34ecb0776010470274))
+* **cua-sandbox:** bind Python QEMU QMP control sockets over private UNIX sockets ([#10762](https://github.com/trycua/cua/issues/10762)) ([6dd790c](https://github.com/trycua/cua/commit/6dd790c1876ec05af174b5f00d1e6af4ad1272e1))
+* **cua-sandbox:** check adb start-server exit code and handle invalid QMP JSON frames ([#10339](https://github.com/trycua/cua/issues/10339)) ([aec4c55](https://github.com/trycua/cua/commit/aec4c55ac7d480e814ade44a44ecec6b8d65d55c))
+* **cua-sandbox:** delete only QEMU session overlays the runtime created ([#10574](https://github.com/trycua/cua/issues/10574)) ([6c905b0](https://github.com/trycua/cua/commit/6c905b0d3f2bc6a5906bf6a10f8323d4a036acb6))
+* **cua-sandbox:** drop vulnerable tar, extract-zip and file-type from Bubblewrap ([#10911](https://github.com/trycua/cua/issues/10911)) ([aacbf69](https://github.com/trycua/cua/commit/aacbf695283231dc0f79cedb9cac8161289ce1a2))
+* **cua-sandbox:** enforce ownership checks for Docker, Tart, and Hyper-V and parameterize PowerShell calls ([#10746](https://github.com/trycua/cua/issues/10746)) ([ff5074a](https://github.com/trycua/cua/commit/ff5074ac65e733c38b2cdde193c8fd9e4fc3761b))
+* **cua-sandbox:** harden QEMU disk admission, loopback bindings, WSL execution, and PID stop ([#10728](https://github.com/trycua/cua/issues/10728)) ([9913d5b](https://github.com/trycua/cua/commit/9913d5bed6d94ea2a19def266df6e8084de7a9d2))
+* **cua-sandbox:** isolate per-call QEMU overlay ownership and reuse WSL2 native runtime ([#10581](https://github.com/trycua/cua/issues/10581)) ([16c1ea2](https://github.com/trycua/cua/commit/16c1ea279a2d40a9d2172de4fd6614a3d7d67f80))
+* **cua-sandbox:** keep a sandbox when another create uses its name ([#11248](https://github.com/trycua/cua/issues/11248)) ([d588194](https://github.com/trycua/cua/commit/d5881943ef021d920f5d511b2c2e7de48e0ee525))
+* **cua-sandbox:** keep blocking ephemeral sandboxes alive for the with body ([#10573](https://github.com/trycua/cua/issues/10573)) ([51386b5](https://github.com/trycua/cua/commit/51386b558e84f452a0e808378fdece48873133e8))
+* **cua-sandbox:** keep SSH tunnels open and stop truncating transfers ([#10822](https://github.com/trycua/cua/issues/10822)) ([e19a9e1](https://github.com/trycua/cua/commit/e19a9e112ff923e1fca1ac625c50535e603fcbcf))
+* **cua-sandbox:** keep state files private and pin pwa2apk ([#10852](https://github.com/trycua/cua/issues/10852)) ([848c66f](https://github.com/trycua/cua/commit/848c66f2b6a192d111744063b44c17fb0d406d94))
+* **cua-sandbox:** keep the VM when suspend fails, and never write to a caller's disk ([#10845](https://github.com/trycua/cua/issues/10845)) ([aef755f](https://github.com/trycua/cua/commit/aef755fce7390fd32908e98d6d406b6357df4952))
+* **cua-sandbox:** pin pwa2apk in the cloud-init script ([#10863](https://github.com/trycua/cua/issues/10863)) ([8f89d24](https://github.com/trycua/cua/commit/8f89d2412cabb7a2d76abe7250dcb31a7884edca))
+* **cua-sandbox:** pin SSH host keys, stage QEMU images atomically, and guard Android AVD ownership ([#10804](https://github.com/trycua/cua/issues/10804)) ([2a69c9d](https://github.com/trycua/cua/commit/2a69c9d8c7c9740d966c7ad3100d70cc78ab74e3))
+* **cua-sandbox:** require gRPC bearer token on Android emulator and harden Bubblewrap manifest validation ([#10765](https://github.com/trycua/cua/issues/10765)) ([a5d6274](https://github.com/trycua/cua/commit/a5d6274ae6692ee10cd54f66333c80551b57e768))
+* **cua-sandbox:** stage installer downloads privately and verify them ([#8573](https://github.com/trycua/cua/issues/8573)) ([#8590](https://github.com/trycua/cua/issues/8590)) ([83a764e](https://github.com/trycua/cua/commit/83a764e79bc93491f2f1ca0d0a380e8b1e97df0a))
+* **cua-sandbox:** stop Lume VMs non-destructively during checkpoint ([#10795](https://github.com/trycua/cua/issues/10795)) ([0f474e5](https://github.com/trycua/cua/commit/0f474e5fa607a3b71193a078893a420b1b798d49))
+* **cua-sandbox:** track per-VM ephemeral state, clean efivars sidecars, and close unstarted sync coroutines ([#10591](https://github.com/trycua/cua/issues/10591)) ([e8a35de](https://github.com/trycua/cua/commit/e8a35de1b1611ee14cb7f523bbe1145630f1aae8))
+* **cua-sandbox:** unify v2 image cache keys, require HTTPS/sha256 downloads, and use ephemeral build tokens ([#10849](https://github.com/trycua/cua/issues/10849)) ([82d5f99](https://github.com/trycua/cua/commit/82d5f99e8c1c9a673d080b516c3a0375d85c8c93))
+* **cua-sandbox:** use aarch64 for Linux QEMU VMs on arm64 hosts ([#10633](https://github.com/trycua/cua/issues/10633)) ([8c1a5cd](https://github.com/trycua/cua/commit/8c1a5cd2b727311ffbac1b8676fe061ece83207f)), closes [#3324](https://github.com/trycua/cua/issues/3324)
+* **cua-sandbox:** verify uv and cua-spacesd before a build installs them ([#10866](https://github.com/trycua/cua/issues/10866)) ([b234a2d](https://github.com/trycua/cua/commit/b234a2d5e8f1e93c7f4b5d089e288aa445f28488))
+* **cua-sandbox:** write env vars and package specs to guests as data ([#10880](https://github.com/trycua/cua/issues/10880)) ([0ced2be](https://github.com/trycua/cua/commit/0ced2be9f9465feef682da557e9a801056783670))
+* **cua-vmm,cua-image:** bind registry credentials strictly to matching registry hosts ([#10785](https://github.com/trycua/cua/issues/10785)) ([e587aaa](https://github.com/trycua/cua/commit/e587aaad1ae9bcdee3fd016d8483e82fc1a52418))
+* **cua:** retire cua-agent package and remove workspace dependencies ([#9806](https://github.com/trycua/cua/issues/9806)) ([8efbf70](https://github.com/trycua/cua/commit/8efbf7065cc2f3a302331cc053cd9aebbef1e4c7))
+* **deps:** remediate open High/Critical Dependabot alerts (litellm, dhcp) and clear Medium Python lockfile alerts [CUA-5212] ([#9759](https://github.com/trycua/cua/issues/9759)) ([cbc91d3](https://github.com/trycua/cua/commit/cbc91d3ab2a93b615a37df27f266eb955e5ba1df))
+* **deps:** upgrade fastmcp to &gt;=3.4.10 for Dependabot alert [#2305](https://github.com/trycua/cua/issues/2305) ([#9777](https://github.com/trycua/cua/issues/9777)) ([e668128](https://github.com/trycua/cua/commit/e668128e5db028dd2ecec2f0b75e5c41803a83b4))
+* **images:** remove the deprecated XFCE and Kasm images ([#10828](https://github.com/trycua/cua/issues/10828)) ([13837dd](https://github.com/trycua/cua/commit/13837dd7cf86d8e242e9f80d66132dd913effdec))
+* **libs/python:** keep volume writes in the volume, failed launches clean and errors visible ([#11138](https://github.com/trycua/cua/issues/11138)) ([82acb01](https://github.com/trycua/cua/commit/82acb01bb1513ef04562ea5a59a0963fd9098a32))
+* **lume:** require bearer auth on HTTP server and move daemon logs to private user directories ([#10796](https://github.com/trycua/cua/issues/10796)) ([f8189f9](https://github.com/trycua/cua/commit/f8189f949942bb3990f4668c1a326484d96cfce6))
+* **python:** bound image pulls, keep credentials out of logs and clean up ([#11084](https://github.com/trycua/cua/issues/11084)) ([353831c](https://github.com/trycua/cua/commit/353831cb4bcd6bbca5b0993d83e41c77596a0e45))
+* **python:** bound waits, keep secrets private and clean up failed sandboxes ([#11023](https://github.com/trycua/cua/issues/11023)) ([43e5811](https://github.com/trycua/cua/commit/43e58113de410bb63aa9801ef5f36350ce2b71bb))
+* **python:** shell-quote Android typing, preserve TLS verification, validate OCI refs, and harden keytool usage ([#10876](https://github.com/trycua/cua/issues/10876)) ([de82832](https://github.com/trycua/cua/commit/de828325ece3be50dfdf77143d40d44ba838d390))
+* **python:** verify Android host tools, Windows ISOs and pinned app downloads ([#10883](https://github.com/trycua/cua/issues/10883)) ([de021b6](https://github.com/trycua/cua/commit/de021b6b83ffe5e3056359663a20faa51601ce65))
+* **sandbox:** accept path in QMP drag and preserve legacy coordinates ([#10535](https://github.com/trycua/cua/issues/10535)) ([48e66bf](https://github.com/trycua/cua/commit/48e66bfa72f5ee271b8673e090448d4ccb45a18e))
+* **sandbox:** report Lume checkpoint creation time instead of call time ([#10209](https://github.com/trycua/cua/issues/10209)) ([14bf8a0](https://github.com/trycua/cua/commit/14bf8a0d0dafcde304d7d08ccedc9b13eeade3d3)), closes [#4954](https://github.com/trycua/cua/issues/4954)
+* **sandbox:** validate QEMURuntime mode and mode-specific options (CUA-5356) ([#10283](https://github.com/trycua/cua/issues/10283)) ([4963831](https://github.com/trycua/cua/commit/496383171ac7a563b265abbef5f0e6ba0caeac9f)), closes [#3160](https://github.com/trycua/cua/issues/3160)
+
 ## [0.11.18](https://github.com/trycua/cua/compare/sandbox-v0.11.17...sandbox-v0.11.18) (2026-11-22)
 
 
