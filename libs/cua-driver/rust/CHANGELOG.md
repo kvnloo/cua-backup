@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.88.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.88.2...cua-driver-rs-v0.88.3) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-driver,ci:** eliminate flaky unit/E2E tests and fix CI cache, prelink, and timeout bottlenecks ([#11227](https://github.com/trycua/cua/issues/11227)) ([b5cc29a](https://github.com/trycua/cua/commit/b5cc29ac652e4649a266e17cd418462e33744c8f))
+* **cua-driver:** bound shared_display budget, preserve SCK SkyLight reserve, and record step timings ([#11245](https://github.com/trycua/cua/issues/11245)) ([bab80b1](https://github.com/trycua/cua/commit/bab80b1d7cf43e7d322f34ad83db474de957d53b))
+* **cua-driver:** populate macOS Display.monitors and fix multi-monitor frame wording ([#11229](https://github.com/trycua/cua/issues/11229)) ([485da7a](https://github.com/trycua/cua/commit/485da7a6d0ccfce0c9d4aec6b407df5b684e651f))
+* **cua-driver:** unify Layer 1 capture on native RawFrame and drop subprocess hot paths ([#11236](https://github.com/trycua/cua/issues/11236)) ([5fe1d31](https://github.com/trycua/cua/commit/5fe1d3172c22f13dd5b2278ebe4f2d0052a9806f))
+
 ## [0.88.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.88.1...cua-driver-rs-v0.88.2) (2026-12-29)
 
 
